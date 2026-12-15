@@ -19,8 +19,7 @@ import {
   koffi,
   tidesdb_open,
   tidesdb_close,
-  tidesdb_default_config,
-  tidesdb_default_column_family_config,
+  tidesdb_strerror,
   tidesdb_create_column_family,
   tidesdb_drop_column_family,
   tidesdb_rename_column_family,
@@ -29,266 +28,94 @@ import {
   tidesdb_list_column_families,
   tidesdb_txn_begin,
   tidesdb_txn_begin_with_isolation,
-  tidesdb_register_comparator,
-  tidesdb_get_comparator,
-  tidesdb_get_cache_stats,
+  tidesdb_txn_begin_cf,
+  tidesdb_txn_begin_at_snapshot,
+  tidesdb_txn_begin_at_seq,
+  tidesdb_snapshot_create,
+  tidesdb_oldest_readable_seq,
+  tidesdb_recover_prepared,
+  tidesdb_flush_memtable,
+  tidesdb_is_flushing,
+  tidesdb_sync_wal,
   tidesdb_backup,
   tidesdb_checkpoint,
-  tidesdb_purge,
   tidesdb_get_db_stats,
-  tidesdb_delete_column_family,
-  tidesdb_promote_to_primary,
-  tidesdb_cancel_background_work,
-  tidesdb_objstore_default_config,
-  tidesdb_objstore_fs_create,
-  tidesdb_objstore_s3_create_config,
-  tidesdb_init,
-  tidesdb_finalize,
+  tidesdb_get_cache_stats,
+  tidesdb_get_stall_stats,
+  tidesdb_get_io_stats,
+  tidesdb_get_klog_encoding_stats,
+  tidesdb_get_vlog_encoding_stats,
+  tidesdb_stall_reason_name,
+  tidesdb_io_class_name,
   tidesdb_raise_open_file_limit,
   tidesdb_compression_available,
-  tidesdb_cf_config_load_from_ini,
-  tidesdb_cf_config_save_to_ini,
+  tidesdb_free,
+  EncodingStatsStruct,
+  PreparedTxnStruct,
+  TDB_MAX_ENCODING_CHAINS,
+  copyBytes,
+  toBigInt,
+  toNumber,
+  RegisteredCallback,
 } from "./ffi";
 import { checkResult, TidesDBError } from "./error";
-import { ColumnFamily } from "./column-family";
+import { ColumnFamily, ColumnFamilyOwner } from "./column-family";
 import { Transaction } from "./transaction";
+import { Snapshot } from "./snapshot";
+import {
+  buildConfigStruct,
+  buildCfConfigStruct,
+  checkIsolationLevel,
+  defaultColumnFamilyConfig,
+  mergeDefined,
+} from "./config";
 import {
   Config,
   ColumnFamilyConfig,
-  ObjectStoreConfig,
   CacheStats,
   DbStats,
-  LogLevel,
+  EncodingStats,
+  IoClass,
+  IoStat,
+  IoStats,
   IsolationLevel,
   CompressionAlgorithm,
-  SyncMode,
   ErrorCode,
+  StallReason,
+  StallStat,
+  StallStats,
 } from "./types";
 
 // Opaque pointer type for database
 type DBPtr = unknown;
 
 /**
- * Default database configuration. Sourced from the C library so binding
- * defaults track the upstream library rather than hardcoded constants.
+ * A transaction that was prepared before the last shutdown and never
+ * resolved, as listed by `TidesDB.recoverPrepared()`.
  */
-export function defaultConfig(): Partial<Config> {
-  const cConfig = tidesdb_default_config();
-  return {
-    numFlushThreads: cConfig.num_flush_threads as number,
-    numCompactionThreads: cConfig.num_compaction_threads as number,
-    logLevel: cConfig.log_level as LogLevel,
-    blockCacheSize: cConfig.block_cache_size as number,
-    maxOpenSSTables: cConfig.max_open_sstables as number,
-    maxMemoryUsage: cConfig.max_memory_usage as number,
-    logToFile: (cConfig.log_to_file as number) !== 0,
-    logTruncationAt: cConfig.log_truncation_at as number,
-    unifiedMemtable: (cConfig.unified_memtable as number) !== 0,
-    unifiedMemtableWriteBufferSize: cConfig.unified_memtable_write_buffer_size as number,
-    unifiedMemtableSkipListMaxLevel: cConfig.unified_memtable_skip_list_max_level as number,
-    unifiedMemtableSkipListProbability: cConfig.unified_memtable_skip_list_probability as number,
-    unifiedMemtableSyncMode: cConfig.unified_memtable_sync_mode as SyncMode,
-    unifiedMemtableSyncIntervalUs: cConfig.unified_memtable_sync_interval_us as number,
-    maxConcurrentFlushes: cConfig.max_concurrent_flushes as number,
-    finishCompactionsOnClose: (cConfig.finish_compactions_on_close as number) !== 0,
-  };
-}
-
-/**
- * Default column family configuration.
- */
-export function defaultColumnFamilyConfig(): ColumnFamilyConfig {
-  const cConfig = tidesdb_default_column_family_config();
-  return {
-    writeBufferSize: cConfig.write_buffer_size as number,
-    levelSizeRatio: cConfig.level_size_ratio as number,
-    minLevels: cConfig.min_levels as number,
-    dividingLevelOffset: cConfig.dividing_level_offset as number,
-    klogValueThreshold: cConfig.klog_value_threshold as number,
-    compressionAlgorithm: cConfig.compression_algorithm as CompressionAlgorithm,
-    enableBloomFilter: cConfig.enable_bloom_filter !== 0,
-    bloomFpr: cConfig.bloom_fpr as number,
-    enableBlockIndexes: cConfig.enable_block_indexes !== 0,
-    indexSampleRatio: cConfig.index_sample_ratio as number,
-    blockIndexPrefixLen: cConfig.block_index_prefix_len as number,
-    syncMode: cConfig.sync_mode as SyncMode,
-    syncIntervalUs: cConfig.sync_interval_us as number,
-    skipListMaxLevel: cConfig.skip_list_max_level as number,
-    skipListProbability: cConfig.skip_list_probability as number,
-    defaultIsolationLevel: cConfig.default_isolation_level as IsolationLevel,
-    minDiskSpace: cConfig.min_disk_space as number,
-    l1FileCountTrigger: cConfig.l1_file_count_trigger as number,
-    l0QueueStallThreshold: cConfig.l0_queue_stall_threshold as number,
-    tombstoneDensityTrigger: cConfig.tombstone_density_trigger as number,
-    tombstoneDensityMinEntries: cConfig.tombstone_density_min_entries as number,
-    useBtree: cConfig.use_btree !== 0,
-    objectLazyCompaction: cConfig.object_lazy_compaction !== 0,
-    objectPrefetchCompaction: cConfig.object_prefetch_compaction !== 0,
-  };
-}
-
-/**
- * Default object store configuration.
- */
-export function defaultObjectStoreConfig(): ObjectStoreConfig {
-  const cConfig = tidesdb_objstore_default_config();
-  return {
-    localCachePath: null,
-    localCacheMaxBytes: cConfig.local_cache_max_bytes as number,
-    cacheOnRead: cConfig.cache_on_read !== 0,
-    cacheOnWrite: cConfig.cache_on_write !== 0,
-    maxConcurrentUploads: cConfig.max_concurrent_uploads as number,
-    maxConcurrentDownloads: cConfig.max_concurrent_downloads as number,
-    multipartThreshold: cConfig.multipart_threshold as number,
-    multipartPartSize: cConfig.multipart_part_size as number,
-    syncManifestToObject: cConfig.sync_manifest_to_object !== 0,
-    replicateWal: cConfig.replicate_wal !== 0,
-    walUploadSync: cConfig.wal_upload_sync !== 0,
-    walSyncThresholdBytes: cConfig.wal_sync_threshold_bytes as number,
-    walSyncOnCommit: cConfig.wal_sync_on_commit !== 0,
-    replicaMode: cConfig.replica_mode !== 0,
-    replicaSyncIntervalUs: cConfig.replica_sync_interval_us as number,
-    replicaReplayWal: cConfig.replica_replay_wal !== 0,
-  };
-}
-
-/**
- * Marshal a (defaults-merged) ColumnFamilyConfig into the C
- * `tidesdb_column_family_config_t` struct shape koffi expects.
- */
-function buildCfConfigStruct(
-  c: ColumnFamilyConfig,
-  name: string,
-): Record<string, unknown> {
-  const comparatorNameArr = new Array(64).fill(0);
-  if (c.comparatorName) {
-    const nameBytes = Buffer.from(c.comparatorName, "utf8");
-    for (let i = 0; i < Math.min(nameBytes.length, 63); i++) {
-      comparatorNameArr[i] = nameBytes[i];
-    }
-  }
-
-  const comparatorCtxArr = new Array(256).fill(0);
-
-  const nameArr = new Array(128).fill(0);
-  const cfNameBytes = Buffer.from(name, "utf8");
-  for (let i = 0; i < Math.min(cfNameBytes.length, 127); i++) {
-    nameArr[i] = cfNameBytes[i];
-  }
-
-  return {
-    name: nameArr,
-    write_buffer_size: c.writeBufferSize!,
-    level_size_ratio: c.levelSizeRatio!,
-    min_levels: c.minLevels!,
-    dividing_level_offset: c.dividingLevelOffset!,
-    klog_value_threshold: c.klogValueThreshold!,
-    compression_algorithm: c.compressionAlgorithm!,
-    enable_bloom_filter: c.enableBloomFilter ? 1 : 0,
-    bloom_fpr: c.bloomFpr!,
-    enable_block_indexes: c.enableBlockIndexes ? 1 : 0,
-    index_sample_ratio: c.indexSampleRatio!,
-    block_index_prefix_len: c.blockIndexPrefixLen!,
-    sync_mode: c.syncMode!,
-    sync_interval_us: c.syncIntervalUs!,
-    comparator_name: comparatorNameArr,
-    comparator_ctx_str: comparatorCtxArr,
-    comparator_fn_cached: null,
-    comparator_ctx_cached: null,
-    skip_list_max_level: c.skipListMaxLevel!,
-    skip_list_probability: c.skipListProbability!,
-    default_isolation_level: c.defaultIsolationLevel!,
-    min_disk_space: c.minDiskSpace!,
-    l1_file_count_trigger: c.l1FileCountTrigger!,
-    l0_queue_stall_threshold: c.l0QueueStallThreshold!,
-    tombstone_density_trigger: c.tombstoneDensityTrigger ?? 0,
-    tombstone_density_min_entries: c.tombstoneDensityMinEntries ?? 0,
-    use_btree: c.useBtree ? 1 : 0,
-    commit_hook_fn: null,
-    commit_hook_ctx: null,
-    object_target_file_size: 0,
-    object_lazy_compaction: c.objectLazyCompaction ? 1 : 0,
-    object_prefetch_compaction: c.objectPrefetchCompaction === false ? 0 : 1,
-  };
-}
-
-/**
- * Decode a C `tidesdb_column_family_config_t` struct (as returned by koffi)
- * into a ColumnFamilyConfig.
- */
-function decodeCfConfigStruct(
-  d: Record<string, unknown>,
-): ColumnFamilyConfig {
-  return {
-    writeBufferSize: d.write_buffer_size as number,
-    levelSizeRatio: d.level_size_ratio as number,
-    minLevels: d.min_levels as number,
-    dividingLevelOffset: d.dividing_level_offset as number,
-    klogValueThreshold: d.klog_value_threshold as number,
-    compressionAlgorithm: d.compression_algorithm as CompressionAlgorithm,
-    enableBloomFilter: (d.enable_bloom_filter as number) !== 0,
-    bloomFpr: d.bloom_fpr as number,
-    enableBlockIndexes: (d.enable_block_indexes as number) !== 0,
-    indexSampleRatio: d.index_sample_ratio as number,
-    blockIndexPrefixLen: d.block_index_prefix_len as number,
-    syncMode: d.sync_mode as SyncMode,
-    syncIntervalUs: d.sync_interval_us as number,
-    skipListMaxLevel: d.skip_list_max_level as number,
-    skipListProbability: d.skip_list_probability as number,
-    defaultIsolationLevel: d.default_isolation_level as IsolationLevel,
-    minDiskSpace: d.min_disk_space as number,
-    l1FileCountTrigger: d.l1_file_count_trigger as number,
-    l0QueueStallThreshold: d.l0_queue_stall_threshold as number,
-    tombstoneDensityTrigger: d.tombstone_density_trigger as number,
-    tombstoneDensityMinEntries: d.tombstone_density_min_entries as number,
-    useBtree: (d.use_btree as number) !== 0,
-    objectLazyCompaction: (d.object_lazy_compaction as number) !== 0,
-    objectPrefetchCompaction: (d.object_prefetch_compaction as number) !== 0,
-  };
+export interface PreparedTransaction {
+  /** The transaction id it was prepared under. */
+  xid: Buffer;
+  /** The transaction, in the prepared state. */
+  txn: Transaction;
 }
 
 /**
  * TidesDB database instance.
  */
-export class TidesDB {
+export class TidesDB implements ColumnFamilyOwner {
   private _db: DBPtr | null;
+  private _hooks = new Map<bigint, RegisteredCallback>();
 
   private constructor(db: DBPtr) {
     this._db = db;
   }
 
   /**
-   * Explicitly initialize the TidesDB library, optionally with custom memory
-   * allocators. This is **optional** -- the library auto-initializes on first
-   * use with the system allocator. Custom allocators are not supported from
-   * TypeScript, so this always uses the system allocator.
-   *
-   * MUST be called before any other TidesDB call if used. Calling it after the
-   * library has already initialized (e.g. after the first `open()`) is a no-op.
-   *
-   * @returns `true` if this call performed the initialization, `false` if the
-   *          library was already initialized.
-   */
-  static init(): boolean {
-    return tidesdb_init(null, null, null, null) === 0;
-  }
-
-  /**
-   * Finalize the TidesDB library and reset the allocator. After this call,
-   * `init()` may be called again.
-   *
-   * Advanced / teardown use only. Do not call while any database, transaction,
-   * iterator, or registered callback is still live -- doing so invalidates them.
-   */
-  static finalize(): void {
-    tidesdb_finalize();
-  }
-
-  /**
    * Raise this process's open-file ceiling toward `desired` descriptors so a
-   * database can keep more SSTables open. Call **before** `open()` -- the engine
-   * sizes `maxOpenSSTables` to fit the ceiling at open time. An explicit,
-   * opt-in operator action; a failed or partial raise is non-fatal.
+   * database can keep more SSTables open. Call **before** `open()`, since the
+   * engine lowers `maxOpenSSTables` to fit the ceiling at open time. An
+   * explicit, opt-in operator action; a failed or partial raise is non-fatal.
    *
    * @param desired Target descriptor count; `<= 0` just reports the current ceiling.
    * @returns The open-file ceiling in effect after the attempt.
@@ -310,93 +137,36 @@ export class TidesDB {
   }
 
   /**
-   * Open a TidesDB database with the given configuration.
+   * The library's short description of a result code. An unrecognised code
+   * describes itself as unknown.
+   * @param code Any `ErrorCode` value.
+   */
+  static strerror(code: number): string {
+    return tidesdb_strerror(code) as string;
+  }
+
+  /**
+   * The library's stable short name for a stall reason.
+   */
+  static stallReasonName(reason: StallReason): string {
+    return tidesdb_stall_reason_name(reason) as string;
+  }
+
+  /**
+   * The library's stable short name for an io class.
+   */
+  static ioClassName(cls: IoClass): string {
+    return tidesdb_io_class_name(cls) as string;
+  }
+
+  /**
+   * Open or create a database with the given configuration. Fields left out
+   * take the library defaults. Throws `ErrLocked` when another handle, in this
+   * process or another, already has the directory open, and
+   * `ErrRootExecution` when the process runs as root.
    */
   static open(config: Config): TidesDB {
-    const defaults = defaultConfig();
-    const mergedConfig = { ...defaults, ...config };
-
-    // Create object store connector and config if requested
-    let objStorePtr: unknown = null;
-    let objStoreCfg: Record<string, unknown> | null = null;
-
-    if (mergedConfig.objectStoreFsPath) {
-      objStorePtr = tidesdb_objstore_fs_create(mergedConfig.objectStoreFsPath);
-      if (!objStorePtr) {
-        throw new Error("failed to create filesystem object store connector");
-      }
-    } else if (mergedConfig.objectStoreS3Config) {
-      if (!tidesdb_objstore_s3_create_config) {
-        throw new Error(
-          "S3 object store support is not available in this build of libtidesdb (rebuild with TIDESDB_WITH_S3)",
-        );
-      }
-      const s3 = mergedConfig.objectStoreS3Config;
-      objStorePtr = tidesdb_objstore_s3_create_config({
-        endpoint: s3.endpoint,
-        bucket: s3.bucket,
-        prefix: s3.prefix ?? null,
-        access_key: s3.accessKey,
-        secret_key: s3.secretKey,
-        region: s3.region ?? null,
-        use_ssl: s3.useSsl === false ? 0 : 1,
-        use_path_style: s3.usePathStyle ? 1 : 0,
-        tls_ca_path: s3.tlsCaPath ?? null,
-        tls_insecure_skip_verify: s3.tlsInsecureSkipVerify ? 1 : 0,
-        multipart_threshold: s3.multipartThreshold ?? 0,
-        multipart_part_size: s3.multipartPartSize ?? 0,
-      });
-      if (!objStorePtr) {
-        throw new Error("failed to create S3 object store connector");
-      }
-    }
-
-    // An object store connector (FS or S3) was created; build its behavior config.
-    if (objStorePtr) {
-      const osDefaults = defaultObjectStoreConfig();
-      const osConfig = { ...osDefaults, ...mergedConfig.objectStoreConfig };
-
-      objStoreCfg = {
-        local_cache_path: osConfig.localCachePath ?? null,
-        local_cache_max_bytes: osConfig.localCacheMaxBytes ?? 0,
-        cache_on_read: osConfig.cacheOnRead === false ? 0 : 1,
-        cache_on_write: osConfig.cacheOnWrite === false ? 0 : 1,
-        max_concurrent_uploads: osConfig.maxConcurrentUploads ?? 4,
-        max_concurrent_downloads: osConfig.maxConcurrentDownloads ?? 8,
-        multipart_threshold: osConfig.multipartThreshold ?? 67108864,
-        multipart_part_size: osConfig.multipartPartSize ?? 8388608,
-        sync_manifest_to_object: osConfig.syncManifestToObject === false ? 0 : 1,
-        replicate_wal: osConfig.replicateWal === false ? 0 : 1,
-        wal_upload_sync: osConfig.walUploadSync ? 1 : 0,
-        wal_sync_threshold_bytes: osConfig.walSyncThresholdBytes ?? 1048576,
-        wal_sync_on_commit: osConfig.walSyncOnCommit ? 1 : 0,
-        replica_mode: osConfig.replicaMode ? 1 : 0,
-        replica_sync_interval_us: osConfig.replicaSyncIntervalUs ?? 5000000,
-        replica_replay_wal: osConfig.replicaReplayWal === false ? 0 : 1,
-      };
-    }
-
-    const cConfig = {
-      db_path: mergedConfig.dbPath,
-      num_flush_threads: mergedConfig.numFlushThreads!,
-      num_compaction_threads: mergedConfig.numCompactionThreads!,
-      log_level: mergedConfig.logLevel!,
-      block_cache_size: mergedConfig.blockCacheSize!,
-      max_open_sstables: mergedConfig.maxOpenSSTables!,
-      log_to_file: mergedConfig.logToFile ? 1 : 0,
-      log_truncation_at: mergedConfig.logTruncationAt!,
-      max_memory_usage: mergedConfig.maxMemoryUsage!,
-      unified_memtable: mergedConfig.unifiedMemtable ? 1 : 0,
-      unified_memtable_write_buffer_size: mergedConfig.unifiedMemtableWriteBufferSize!,
-      unified_memtable_skip_list_max_level: mergedConfig.unifiedMemtableSkipListMaxLevel!,
-      unified_memtable_skip_list_probability: mergedConfig.unifiedMemtableSkipListProbability!,
-      unified_memtable_sync_mode: mergedConfig.unifiedMemtableSyncMode!,
-      unified_memtable_sync_interval_us: mergedConfig.unifiedMemtableSyncIntervalUs!,
-      object_store: objStorePtr,
-      object_store_config: objStoreCfg,
-      max_concurrent_flushes: mergedConfig.maxConcurrentFlushes ?? 0,
-      finish_compactions_on_close: mergedConfig.finishCompactionsOnClose ? 1 : 0,
-    };
+    const cConfig = buildConfigStruct(config);
 
     const dbPtrOut: unknown[] = [null];
     const result = tidesdb_open(cConfig, dbPtrOut);
@@ -406,85 +176,99 @@ export class TidesDB {
   }
 
   /**
-   * Close the database.
+   * Get the internal pointer (for internal use).
+   */
+  get ptr(): DBPtr {
+    if (!this._db) throw new Error("Database has been closed");
+    return this._db;
+  }
+
+  /**
+   * Keep a registered commit hook callback alive for a column family, and
+   * release the one it replaces (for internal use).
+   */
+  setHook(cf: unknown, registered: RegisteredCallback | null): void {
+    const key = koffi.address(cf);
+    const previous = this._hooks.get(key);
+    if (previous) koffi.unregister(previous);
+    if (registered) {
+      this._hooks.set(key, registered);
+    } else {
+      this._hooks.delete(key);
+    }
+  }
+
+  /**
+   * Close the database. Every transaction, iterator and snapshot derived from
+   * it must already be freed. Pending data is flushed; a caller that needs it
+   * on the device before closing calls `syncWal()` or `checkpoint()` first.
    */
   close(): void {
     if (this._db) {
       const result = tidesdb_close(this._db);
       this._db = null;
+      for (const registered of this._hooks.values()) {
+        koffi.unregister(registered);
+      }
+      this._hooks.clear();
       checkResult(result, "failed to close database");
     }
   }
 
   /**
-   * Create a new column family with the given configuration.
+   * Create a new column family. Fields left out of `config` take the library
+   * defaults. Throws `ErrExists` if the name is taken.
    */
   createColumnFamily(name: string, config: ColumnFamilyConfig = {}): void {
-    if (!this._db) throw new Error("Database has been closed");
+    const merged = mergeDefined(defaultColumnFamilyConfig(), config);
+    const cConfig = buildCfConfigStruct(merged, name);
 
-    const defaults = defaultColumnFamilyConfig();
-    const mergedConfig = { ...defaults, ...config };
-
-    const cConfig = buildCfConfigStruct(mergedConfig, name);
-
-    const result = tidesdb_create_column_family(this._db, name, cConfig);
+    const result = tidesdb_create_column_family(this.ptr, name, cConfig);
     checkResult(result, "failed to create column family");
   }
 
   /**
-   * Drop a column family and all associated data.
+   * Drop a column family and all associated data. This cannot be undone, and
+   * any handle held for the family is invalid afterwards.
    */
   dropColumnFamily(name: string): void {
-    if (!this._db) throw new Error("Database has been closed");
+    const db = this.ptr;
+    const cf = tidesdb_get_column_family(db, name);
 
-    const result = tidesdb_drop_column_family(this._db, name);
+    const result = tidesdb_drop_column_family(db, name);
     checkResult(result, "failed to drop column family");
+
+    if (cf) this.setHook(cf, null);
   }
 
   /**
-   * Delete a column family by handle.
-   * @param cf Column family handle to delete.
-   */
-  deleteColumnFamily(cf: ColumnFamily): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_delete_column_family(this._db, cf.ptr);
-    checkResult(result, "failed to delete column family");
-  }
-
-  /**
-   * Rename a column family atomically.
-   * Waits for any in-progress flush/compaction to complete before renaming.
+   * Rename a column family atomically. Existing handles stay valid. Throws
+   * `ErrLocked` if the family stayed under compaction for the whole wait.
    * @param oldName Current name of the column family.
    * @param newName New name for the column family.
    */
   renameColumnFamily(oldName: string, newName: string): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_rename_column_family(this._db, oldName, newName);
+    const result = tidesdb_rename_column_family(this.ptr, oldName, newName);
     checkResult(result, "failed to rename column family");
   }
 
   /**
-   * Clone a column family with all its data to a new name.
-   * The clone is completely independent of the source.
+   * Clone a column family with all its data to a new name. The clone is a
+   * point-in-time copy, independent of the source; a commit hook on the source
+   * is not copied.
    * @param sourceName Name of the source column family.
    * @param destName Name for the cloned column family.
    */
   cloneColumnFamily(sourceName: string, destName: string): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_clone_column_family(this._db, sourceName, destName);
+    const result = tidesdb_clone_column_family(this.ptr, sourceName, destName);
     checkResult(result, "failed to clone column family");
   }
 
   /**
-   * Get a column family by name.
+   * Get a column family by name. Throws `ErrNotFound` if it does not exist.
    */
   getColumnFamily(name: string): ColumnFamily {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const cfPtr = tidesdb_get_column_family(this._db, name);
+    const cfPtr = tidesdb_get_column_family(this.ptr, name);
 
     if (!cfPtr) {
       throw new TidesDBError(
@@ -493,61 +277,46 @@ export class TidesDB {
       );
     }
 
-    return new ColumnFamily(cfPtr, name);
+    return new ColumnFamily(this, cfPtr, name);
   }
 
   /**
    * List all column families in the database.
    */
   listColumnFamilies(): string[] {
-    if (!this._db) throw new Error("Database has been closed");
-
     const namesPtrOut: unknown[] = [null];
     const countOut: number[] = [0];
 
     const result = tidesdb_list_column_families(
-      this._db,
+      this.ptr,
       namesPtrOut,
       countOut,
     );
     checkResult(result, "failed to list column families");
 
     const count = countOut[0];
-    if (count === 0 || !namesPtrOut[0]) {
+    const array = namesPtrOut[0];
+    if (count === 0 || !array) {
       return [];
     }
 
-    // Decode the char** array using koffi
-    const names: string[] = [];
-    try {
-      // Read array of char* pointers
-      const ptrArray = koffi.decode(
-        namesPtrOut[0],
-        "char *",
-        count,
-      ) as unknown[];
-      for (let i = 0; i < count; i++) {
-        if (ptrArray[i]) {
-          // Decode each char* to string
-          names.push(koffi.decode(ptrArray[i], "char", 256) as string);
-        }
-      }
-    } catch {
-      // If decoding fails, return empty array
-      return [];
-    }
-
+    // The array and every name in it were allocated for the caller.
+    const ptrs = koffi.decode(array, "void *", count) as unknown[];
+    const names = ptrs.map((p) => {
+      const name = koffi.decode(p, "char", -1) as string;
+      tidesdb_free(p);
+      return name;
+    });
+    tidesdb_free(array);
     return names;
   }
 
   /**
-   * Begin a new transaction with default isolation level.
+   * Begin a new transaction at `IsolationLevel.ReadCommitted`.
    */
   beginTransaction(): Transaction {
-    if (!this._db) throw new Error("Database has been closed");
-
     const txnPtrOut: unknown[] = [null];
-    const result = tidesdb_txn_begin(this._db, txnPtrOut);
+    const result = tidesdb_txn_begin(this.ptr, txnPtrOut);
     checkResult(result, "failed to begin transaction");
 
     return new Transaction(txnPtrOut[0]);
@@ -557,11 +326,10 @@ export class TidesDB {
    * Begin a new transaction with the specified isolation level.
    */
   beginTransactionWithIsolation(isolation: IsolationLevel): Transaction {
-    if (!this._db) throw new Error("Database has been closed");
-
+    checkIsolationLevel(isolation);
     const txnPtrOut: unknown[] = [null];
     const result = tidesdb_txn_begin_with_isolation(
-      this._db,
+      this.ptr,
       isolation,
       txnPtrOut,
     );
@@ -571,202 +339,201 @@ export class TidesDB {
   }
 
   /**
-   * Register a custom comparator with the database.
+   * Begin a new transaction at a column family's configured
+   * `defaultIsolationLevel`.
    */
-  registerComparator(name: string, ctxStr: string = ""): void {
-    if (!this._db) throw new Error("Database has been closed");
+  beginTransactionCf(cf: ColumnFamily): Transaction {
+    const txnPtrOut: unknown[] = [null];
+    const result = tidesdb_txn_begin_cf(this.ptr, cf.ptr, txnPtrOut);
+    checkResult(result, "failed to begin transaction for column family");
 
-    const result = tidesdb_register_comparator(
-      this._db,
-      name,
-      null,
-      ctxStr || null,
-      null,
+    return new Transaction(txnPtrOut[0]);
+  }
+
+  /**
+   * Name the database as it stands now, so it can be read again later with
+   * `beginTransactionAtSnapshot()`. Release the snapshot when done with it.
+   */
+  createSnapshot(): Snapshot {
+    const snapPtrOut: unknown[] = [null];
+    const result = tidesdb_snapshot_create(this.ptr, snapPtrOut);
+    checkResult(result, "failed to create snapshot");
+
+    return new Snapshot(snapPtrOut[0]);
+  }
+
+  /**
+   * Begin a transaction whose reads resolve as of a snapshot. It runs at
+   * `RepeatableRead` with its snapshot pinned there, and accepts writes whose
+   * commit validates against that older point in time. The snapshot must
+   * outlive the transaction.
+   */
+  beginTransactionAtSnapshot(snapshot: Snapshot): Transaction {
+    const txnPtrOut: unknown[] = [null];
+    const result = tidesdb_txn_begin_at_snapshot(
+      this.ptr,
+      snapshot.ptr,
+      txnPtrOut,
     );
-    checkResult(result, "failed to register comparator");
+    checkResult(result, "failed to begin transaction at snapshot");
+
+    return new Transaction(txnPtrOut[0]);
   }
 
   /**
-   * Retrieve a registered comparator by name.
-   * Returns true if the comparator is registered, false otherwise.
-   * @param name Name of the comparator to look up.
+   * Begin a transaction reading as of an explicit sequence, such as one from
+   * `Transaction.readSnapshot()`. Throws `ErrTooOld` once compaction has
+   * discarded the versions that sequence resolves to; a sequence stays
+   * readable only while an open transaction or a snapshot holds it.
    */
-  getComparator(name: string): boolean {
-    if (!this._db) throw new Error("Database has been closed");
+  beginTransactionAtSeq(seq: bigint): Transaction {
+    const txnPtrOut: unknown[] = [null];
+    const result = tidesdb_txn_begin_at_seq(this.ptr, seq, txnPtrOut);
+    checkResult(result, "failed to begin transaction at sequence");
 
-    const fnPtrOut: unknown[] = [null];
-    const ctxPtrOut: unknown[] = [null];
-
-    const result = tidesdb_get_comparator(this._db, name, fnPtrOut, ctxPtrOut);
-    return result === 0;
+    return new Transaction(txnPtrOut[0]);
   }
 
   /**
-   * Create an on-disk backup of the database without blocking reads/writes.
-   * @param dir Backup directory path (must be non-existent or empty).
+   * The oldest sequence `beginTransactionAtSeq()` still accepts. It only
+   * rises while the database is open, and starts again from 0 after a reopen.
+   */
+  oldestReadableSeq(): bigint {
+    return toBigInt(tidesdb_oldest_readable_seq(this.ptr));
+  }
+
+  /**
+   * List the transactions that were prepared before the last shutdown and
+   * never committed or rolled back. Each is in the prepared state; resolve it
+   * with `commitPrepared()` or `rollbackPrepared()` and then free it.
+   *
+   * The set is fixed when the database opens, so calling this again before a
+   * reopen lists the same transactions, including ones already resolved.
+   * Resolve each entry once.
+   */
+  recoverPrepared(): PreparedTransaction[] {
+    const db = this.ptr;
+    const countOut: number[] = [0];
+    let result = tidesdb_recover_prepared(db, null, 0, countOut);
+    checkResult(result, "failed to count prepared transactions");
+
+    const count = countOut[0];
+    if (count <= 0) return [];
+
+    const buf = Buffer.alloc(koffi.sizeof(PreparedTxnStruct) * count);
+    result = tidesdb_recover_prepared(db, buf, count, countOut);
+    checkResult(result, "failed to recover prepared transactions");
+
+    const filled = Math.min(countOut[0], count);
+    const entries = koffi.decode(buf, PreparedTxnStruct, filled) as Array<
+      Record<string, unknown>
+    >;
+    return entries
+      .filter((e) => e.txn)
+      .map((e) => ({
+        // the xid is borrowed from the database, so copy it out
+        xid: copyBytes(e.xid, toNumber(e.xid_size)),
+        txn: new Transaction(e.txn),
+      }));
+  }
+
+  /**
+   * Rotate the memtable and flush it to sstables, waiting a bounded time for
+   * the flush queue to drain. The memtable is shared, so this flushes every
+   * column family. Throws `ErrLocked` if the queue had not drained when the
+   * wait expired; the flush itself carries on.
+   */
+  flushMemtable(): void {
+    const result = tidesdb_flush_memtable(this.ptr);
+    checkResult(result, "failed to flush memtable");
+  }
+
+  /**
+   * Check whether an immutable memtable is queued or being flushed.
+   */
+  isFlushing(): boolean {
+    return tidesdb_is_flushing(this.ptr) !== 0;
+  }
+
+  /**
+   * Force an fsync of the write-ahead log, for explicit durability control
+   * under `SyncMode.None` or `SyncMode.Interval`.
+   */
+  syncWal(): void {
+    const result = tidesdb_sync_wal(this.ptr);
+    checkResult(result, "failed to sync WAL");
+  }
+
+  /**
+   * Write a consistent, directly openable copy of the database into `dir`,
+   * which must be absent or empty. The backup briefly holds commits; a commit
+   * or prepare held past the wait bound throws `ErrLocked` and has ended its
+   * transaction, while a `commitPrepared()` held the same way stays prepared.
+   * @param dir Backup directory path.
    */
   backup(dir: string): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_backup(this._db, dir);
+    const result = tidesdb_backup(this.ptr, dir);
     checkResult(result, "failed to create backup");
   }
 
   /**
-   * Create a lightweight, near-instant snapshot of the database using hard links.
-   * Much faster than backup() as it uses hard links instead of copying SSTable data.
-   * @param dir Checkpoint directory path (must be non-existent or empty, same filesystem).
+   * Establish a durability barrier in the live database: flush the memtable to
+   * L1, then force the value log, the write-ahead log and the manifest to disk
+   * regardless of the sync mode. It writes no copy; use `backup()` for that.
    */
-  checkpoint(dir: string): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_checkpoint(this._db, dir);
+  checkpoint(): void {
+    const result = tidesdb_checkpoint(this.ptr);
     checkResult(result, "failed to create checkpoint");
   }
 
   /**
-   * Purge the entire database by flushing all column families and
-   * synchronously draining flush/compaction work.
-   */
-  purge(): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_purge(this._db);
-    checkResult(result, "failed to purge database");
-  }
-
-  /**
-   * Promote a read-only replica to primary mode.
-   * Only valid when the database was opened in replica mode.
-   */
-  promoteToPrimary(): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_promote_to_primary(this._db);
-    checkResult(result, "failed to promote to primary");
-  }
-
-  /**
-   * Cancel background compaction db-wide. In-flight merges bail safely and
-   * queued compaction is skipped; flushes are unaffected so durability is
-   * preserved. Blocks (bounded) until compaction is idle.
-   *
-   * Sticky for the session and reset on next open -- intended to be called
-   * right before `close()` for a fast shutdown.
-   */
-  cancelBackgroundWork(): void {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const result = tidesdb_cancel_background_work(this._db);
-    checkResult(result, "failed to cancel background work");
-  }
-
-  /**
    * Get aggregate statistics across the entire database instance.
-   * The returned struct is stack-allocated; no free is needed.
    */
   getDbStats(): DbStats {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const cStats = {
-      num_column_families: 0,
-      total_memory: 0,
-      available_memory: 0,
-      resolved_memory_limit: 0,
-      memory_pressure_level: 0,
-      flush_pending_count: 0,
-      total_memtable_bytes: 0,
-      total_immutable_count: 0,
-      total_sstable_count: 0,
-      total_data_size_bytes: 0,
-      num_open_sstables: 0,
-      global_seq: 0,
-      txn_memory_bytes: 0,
-      compaction_queue_size: 0,
-      flush_queue_size: 0,
-      unified_memtable_enabled: 0,
-      unified_memtable_bytes: 0,
-      unified_immutable_count: 0,
-      unified_is_flushing: 0,
-      unified_next_cf_index: 0,
-      unified_wal_generation: 0,
-      object_store_enabled: 0,
-      object_store_connector: null as unknown,
-      local_cache_bytes_used: 0,
-      local_cache_bytes_max: 0,
-      local_cache_num_files: 0,
-      last_uploaded_generation: 0,
-      upload_queue_depth: 0,
-      total_uploads: 0,
-      total_upload_failures: 0,
-      replica_mode: 0,
-      primary_epoch: 0,
-      seen_epoch: 0,
-      uwal_bytes_written: 0,
-      wal_bytes_written: 0,
-      flush_bytes_written: 0,
-      compaction_bytes_written: 0,
-      compaction_bytes_read: 0,
-      user_bytes_written: 0,
-      flush_count: 0,
-      compaction_count: 0,
-    };
-
-    const result = tidesdb_get_db_stats(this._db, cStats);
+    const s: Record<string, unknown> = {};
+    const result = tidesdb_get_db_stats(this.ptr, s);
     checkResult(result, "failed to get database stats");
 
-    // Decode connector string if present
-    let connectorStr = "";
-    if (cStats.object_store_connector) {
-      try {
-        connectorStr = koffi.decode(cStats.object_store_connector, "char", 64) as string;
-      } catch {
-        connectorStr = "";
-      }
-    }
-
     return {
-      numColumnFamilies: cStats.num_column_families as number,
-      totalMemory: cStats.total_memory as number,
-      availableMemory: cStats.available_memory as number,
-      resolvedMemoryLimit: cStats.resolved_memory_limit as number,
-      memoryPressureLevel: cStats.memory_pressure_level as number,
-      flushPendingCount: cStats.flush_pending_count as number,
-      totalMemtableBytes: cStats.total_memtable_bytes as number,
-      totalImmutableCount: cStats.total_immutable_count as number,
-      totalSstableCount: cStats.total_sstable_count as number,
-      totalDataSizeBytes: cStats.total_data_size_bytes as number,
-      numOpenSstables: cStats.num_open_sstables as number,
-      globalSeq: cStats.global_seq as number,
-      txnMemoryBytes: cStats.txn_memory_bytes as number,
-      compactionQueueSize: cStats.compaction_queue_size as number,
-      flushQueueSize: cStats.flush_queue_size as number,
-      unifiedMemtableEnabled: cStats.unified_memtable_enabled !== 0,
-      unifiedMemtableBytes: cStats.unified_memtable_bytes as number,
-      unifiedImmutableCount: cStats.unified_immutable_count as number,
-      unifiedIsFlushing: cStats.unified_is_flushing !== 0,
-      unifiedNextCfIndex: cStats.unified_next_cf_index as number,
-      unifiedWalGeneration: cStats.unified_wal_generation as number,
-      objectStoreEnabled: cStats.object_store_enabled !== 0,
-      objectStoreConnector: connectorStr,
-      localCacheBytesUsed: cStats.local_cache_bytes_used as number,
-      localCacheBytesMax: cStats.local_cache_bytes_max as number,
-      localCacheNumFiles: cStats.local_cache_num_files as number,
-      lastUploadedGeneration: cStats.last_uploaded_generation as number,
-      uploadQueueDepth: cStats.upload_queue_depth as number,
-      totalUploads: cStats.total_uploads as number,
-      totalUploadFailures: cStats.total_upload_failures as number,
-      replicaMode: cStats.replica_mode !== 0,
-      primaryEpoch: cStats.primary_epoch as number,
-      seenEpoch: cStats.seen_epoch as number,
-      uwalBytesWritten: cStats.uwal_bytes_written as number,
-      walBytesWritten: cStats.wal_bytes_written as number,
-      flushBytesWritten: cStats.flush_bytes_written as number,
-      compactionBytesWritten: cStats.compaction_bytes_written as number,
-      compactionBytesRead: cStats.compaction_bytes_read as number,
-      userBytesWritten: cStats.user_bytes_written as number,
-      flushCount: cStats.flush_count as number,
-      compactionCount: cStats.compaction_count as number,
+      numColumnFamilies: s.num_column_families as number,
+      immutableMemtableCount: s.immutable_memtable_count as number,
+      compactionPendingCount: s.compaction_pending_count as number,
+      totalSstableCount: s.total_sstable_count as number,
+      totalDataSizeBytes: toNumber(s.total_data_size_bytes),
+      numOpenSstables: s.num_open_sstables as number,
+      globalSeq: toBigInt(s.global_seq),
+      minSnapshotSeq: toBigInt(s.min_snapshot_seq),
+      activeTxnCount: s.active_txn_count as number,
+      txnMemoryBytes: toNumber(s.txn_memory_bytes),
+      txnCommits: toNumber(s.txn_commits),
+      txnConflicts: toNumber(s.txn_conflicts),
+      memtableBytes: toNumber(s.memtable_bytes),
+      isFlushing: (s.is_flushing as number) !== 0,
+      nextCfIndex: s.next_cf_index as number,
+      walGeneration: toNumber(s.wal_generation),
+      flushCount: toNumber(s.flush_count),
+      compactionCount: toNumber(s.compaction_count),
+      flushBytesWritten: toNumber(s.flush_bytes_written),
+      compactionBytesWritten: toNumber(s.compaction_bytes_written),
+      compactionBytesRead: toNumber(s.compaction_bytes_read),
+      walBytesWritten: toNumber(s.wal_bytes_written),
+      userBytesWritten: toNumber(s.user_bytes_written),
+      vlogFileSize: toNumber(s.vlog_file_size),
+      vlogValueCount: toNumber(s.vlog_value_count),
+      vlogUsedBytes: toNumber(s.vlog_used_bytes),
+      vlogStoredBytes: toNumber(s.vlog_stored_bytes),
+      vlogLiveBytes: toNumber(s.vlog_live_bytes),
+      vlogSegmentCount: toNumber(s.vlog_segment_count),
+      vlogBytesWritten: toNumber(s.vlog_bytes_written),
+      vlogDeadBytes: toNumber(s.vlog_dead_bytes),
+      vlogReclaimCalls: toNumber(s.vlog_reclaim_calls),
+      vlogReclaimPasses: toNumber(s.vlog_reclaim_passes),
+      vlogSegmentsRetired: toNumber(s.vlog_segments_retired),
+      vlogSegmentsDrainable: toNumber(s.vlog_segments_drainable),
+      writesThrottled: toNumber(s.writes_throttled),
+      writesBlocked: toNumber(s.writes_blocked),
+      writeStallUs: toNumber(s.write_stall_us),
+      writeStallCeilingHits: toNumber(s.write_stall_ceiling_hits),
     };
   }
 
@@ -774,76 +541,116 @@ export class TidesDB {
    * Get statistics about the block cache.
    */
   getCacheStats(): CacheStats {
-    if (!this._db) throw new Error("Database has been closed");
-
-    const cStats = {
-      enabled: 0,
-      total_entries: 0,
-      total_bytes: 0,
-      hits: 0,
-      misses: 0,
-      hit_rate: 0.0,
-      num_partitions: 0,
-    };
-
-    const result = tidesdb_get_cache_stats(this._db, cStats);
+    const s: Record<string, unknown> = {};
+    const result = tidesdb_get_cache_stats(this.ptr, s);
     checkResult(result, "failed to get cache stats");
 
     return {
-      enabled: cStats.enabled !== 0,
-      totalEntries: cStats.total_entries as number,
-      totalBytes: cStats.total_bytes as number,
-      hits: cStats.hits as number,
-      misses: cStats.misses as number,
-      hitRate: cStats.hit_rate as number,
-      numPartitions: cStats.num_partitions as number,
+      enabled: (s.enabled as number) !== 0,
+      totalEntries: toNumber(s.total_entries),
+      totalBytes: toNumber(s.total_bytes),
+      hits: toNumber(s.hits),
+      misses: toNumber(s.misses),
+      hitRate: s.hit_rate as number,
+      numPartitions: toNumber(s.num_partitions),
     };
   }
 
   /**
-   * Load a column family configuration from an INI file section.
-   *
-   * Fields absent from the section keep their library defaults, so the result
-   * is a complete config suitable for `createColumnFamily()`. This is a
-   * standalone helper -- it does not require an open database.
-   *
-   * @param iniFile Path to the INI file to read.
-   * @param sectionName Section name within the INI file (e.g. the CF name).
-   * @returns The parsed column family configuration.
+   * Get where writers have been made to wait since the database opened.
    */
-  static loadColumnFamilyConfigFromIni(
-    iniFile: string,
-    sectionName: string,
-  ): ColumnFamilyConfig {
-    // Start from defaults so any keys missing from the INI section are
-    // well-defined; the C call overwrites the struct in place with parsed values.
-    const cConfig = buildCfConfigStruct(defaultColumnFamilyConfig(), sectionName);
+  getStallStats(): StallStats {
+    const s: Record<string, unknown> = {};
+    const result = tidesdb_get_stall_stats(this.ptr, s);
+    checkResult(result, "failed to get stall stats");
 
-    const result = tidesdb_cf_config_load_from_ini(iniFile, sectionName, cConfig);
-    checkResult(result, "failed to load column family config from INI");
+    const reasons: StallStat[] = (
+      s.reasons as Array<Record<string, unknown>>
+    ).map((r) => ({
+      count: toNumber(r.count),
+      totalUs: toNumber(r.total_us),
+      maxUs: toNumber(r.max_us),
+    }));
 
-    return decodeCfConfigStruct(cConfig as Record<string, unknown>);
+    return {
+      walAppend: reasons[StallReason.WalAppend],
+      rotateLock: reasons[StallReason.RotateLock],
+      rotateWork: reasons[StallReason.RotateWork],
+      admission: reasons[StallReason.Admission],
+      manifestCommit: reasons[StallReason.ManifestCommit],
+      reasons,
+    };
   }
 
   /**
-   * Save a column family configuration to an INI file section.
-   *
-   * The configuration is merged over the library defaults before writing, so a
-   * partial `config` produces a complete, round-trippable section.
-   *
-   * @param iniFile Path to the INI file to write (created if absent).
-   * @param sectionName Section name within the INI file (e.g. the CF name).
-   * @param config Column family configuration to persist.
+   * Get what each class of file asked of the device since the database
+   * opened. Only the key logs and the write-ahead log are measured.
    */
-  static saveColumnFamilyConfigToIni(
-    iniFile: string,
-    sectionName: string,
-    config: ColumnFamilyConfig = {},
-  ): void {
-    const merged = { ...defaultColumnFamilyConfig(), ...config };
-    const cConfig = buildCfConfigStruct(merged, sectionName);
+  getIoStats(): IoStats {
+    const s: Record<string, unknown> = {};
+    const result = tidesdb_get_io_stats(this.ptr, s);
+    checkResult(result, "failed to get io stats");
 
-    const result = tidesdb_cf_config_save_to_ini(iniFile, sectionName, cConfig);
-    checkResult(result, "failed to save column family config to INI");
+    const classes: IoStat[] = (
+      s.classes as Array<Record<string, unknown>>
+    ).map((c) => ({
+      ops: toNumber(c.ops),
+      bytes: toNumber(c.bytes),
+      totalUs: toNumber(c.total_us),
+      maxUs: toNumber(c.max_us),
+    }));
+
+    return {
+      sstable: classes[IoClass.Sstable],
+      wal: classes[IoClass.Wal],
+      vlog: classes[IoClass.Vlog],
+      classes,
+    };
+  }
+
+  /**
+   * Get what each encoding chain achieved on the key logs, one entry per
+   * chain the live sstables were written with.
+   */
+  getKlogEncodingStats(): EncodingStats[] {
+    return this.encodingStats(
+      tidesdb_get_klog_encoding_stats,
+      "failed to get klog encoding stats",
+    );
+  }
+
+  /**
+   * Get what each encoding chain achieved on the values separated into the
+   * value log.
+   */
+  getVlogEncodingStats(): EncodingStats[] {
+    return this.encodingStats(
+      tidesdb_get_vlog_encoding_stats,
+      "failed to get vlog encoding stats",
+    );
+  }
+
+  private encodingStats(
+    fn: (...args: unknown[]) => number,
+    context: string,
+  ): EncodingStats[] {
+    const max = TDB_MAX_ENCODING_CHAINS;
+    const buf = Buffer.alloc(koffi.sizeof(EncodingStatsStruct) * max);
+    const countOut: unknown[] = [0];
+    const result = fn(this.ptr, buf, max, countOut);
+    checkResult(result, context);
+
+    const count = Math.min(toNumber(countOut[0]), max);
+    if (count === 0) return [];
+
+    const entries = koffi.decode(buf, EncodingStatsStruct, count) as Array<
+      Record<string, unknown>
+    >;
+    return entries.map((e) => ({
+      ids: (e.ids as number[]).slice(0, e.id_count as number),
+      logicalBytes: toNumber(e.logical_bytes),
+      storedBytes: toNumber(e.stored_bytes),
+      itemCount: toNumber(e.item_count),
+    }));
   }
 }

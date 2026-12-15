@@ -20,23 +20,83 @@ import * as os from "os";
 import * as path from "path";
 import {
   TidesDB,
+  ColumnFamily,
+  Transaction,
   IsolationLevel,
   CompressionAlgorithm,
   SyncMode,
+  LogLevel,
+  TxnState,
+  StallReason,
+  IoClass,
   TidesDBError,
   ErrorCode,
   CommitOp,
   defaultConfig,
   defaultColumnFamilyConfig,
-  BuiltinComparator,
+  TDB_MAX_RANGE_BOUND_SIZE,
 } from "./index";
 
+// os.tmpdir() honours TMPDIR, so test data lands wherever the caller points it.
 function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "tidesdb-test-"));
 }
 
 function removeTempDir(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function sleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const b = (s: string): Buffer => Buffer.from(s);
+
+function errorCode(fn: () => unknown): ErrorCode | undefined {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof TidesDBError) return e.code;
+    throw e;
+  }
+  return undefined;
+}
+
+function putCommit(
+  db: TidesDB,
+  cf: ColumnFamily,
+  pairs: Array<[string, string]>,
+): void {
+  const txn = db.beginTransaction();
+  for (const [k, v] of pairs) txn.put(cf, b(k), b(v));
+  txn.commit();
+  txn.free();
+}
+
+function readValue(db: TidesDB, cf: ColumnFamily, key: string): string | null {
+  const txn = db.beginTransaction();
+  try {
+    return txn.get(cf, b(key)).toString();
+  } catch (e) {
+    if (e instanceof TidesDBError && e.code === ErrorCode.ErrNotFound) {
+      return null;
+    }
+    throw e;
+  } finally {
+    txn.free();
+  }
+}
+
+function scanKeys(txn: Transaction, cf: ColumnFamily): string[] {
+  const iter = txn.newIterator(cf);
+  const keys: string[] = [];
+  iter.seekToFirst();
+  while (iter.isValid()) {
+    keys.push(iter.key().toString());
+    iter.next();
+  }
+  iter.free();
+  return keys;
 }
 
 describe("TidesDB", () => {
@@ -49,6 +109,7 @@ describe("TidesDB", () => {
       dbPath: tempDir,
       numFlushThreads: 2,
       numCompactionThreads: 2,
+      logLevel: LogLevel.Warn,
     });
   });
 
@@ -61,273 +122,648 @@ describe("TidesDB", () => {
     removeTempDir(tempDir);
   });
 
+  function reopen(): void {
+    db.close();
+    db = TidesDB.open({ dbPath: tempDir, logLevel: LogLevel.Warn });
+  }
+
   describe("Database Operations", () => {
     test("open and close", () => {
       expect(db).toBeDefined();
       db.close();
     });
 
+    test("close is idempotent", () => {
+      db.close();
+      expect(() => db.close()).not.toThrow();
+    });
+
+    test("operations after close throw", () => {
+      db.close();
+      expect(() => db.beginTransaction()).toThrow("Database has been closed");
+    });
+
     test("create and drop column family", () => {
       db.createColumnFamily("test_cf");
       const cf = db.getColumnFamily("test_cf");
       expect(cf.name).toBe("test_cf");
-
-      const families = db.listColumnFamilies();
-      expect(Array.isArray(families)).toBe(true);
-      // Note: koffi char** decoding may not work perfectly on all platforms
-      // The implementation attempts to decode but may return empty on failure
-      if (families.length > 0) {
-        expect(families).toContain("test_cf");
-      }
+      expect(db.listColumnFamilies()).toContain("test_cf");
 
       db.dropColumnFamily("test_cf");
+      expect(db.listColumnFamilies()).not.toContain("test_cf");
+      expect(errorCode(() => db.getColumnFamily("test_cf"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+    });
+
+    test("list column families returns every name", () => {
+      expect(db.listColumnFamilies()).toEqual([]);
+      db.createColumnFamily("a");
+      db.createColumnFamily("b");
+      db.createColumnFamily("c");
+      expect(db.listColumnFamilies().sort()).toEqual(["a", "b", "c"]);
     });
 
     test("get non-existent column family throws", () => {
-      expect(() => db.getColumnFamily("nonexistent")).toThrow(TidesDBError);
+      expect(errorCode(() => db.getColumnFamily("nonexistent"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+    });
+
+    test("creating an existing column family throws ErrExists", () => {
+      db.createColumnFamily("dup");
+      expect(errorCode(() => db.createColumnFamily("dup"))).toBe(
+        ErrorCode.ErrExists,
+      );
+    });
+
+    test("dropping a missing column family throws ErrNotFound", () => {
+      expect(errorCode(() => db.dropColumnFamily("missing"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+    });
+
+    test("a second open of the same directory throws ErrLocked", () => {
+      const code = errorCode(() =>
+        TidesDB.open({ dbPath: tempDir, logLevel: LogLevel.None }),
+      );
+      expect(code).toBe(ErrorCode.ErrLocked);
+    });
+
+    test("data survives close and reopen", () => {
+      db.createColumnFamily("test_cf");
+      putCommit(db, db.getColumnFamily("test_cf"), [["k", "v"]]);
+      reopen();
+      expect(readValue(db, db.getColumnFamily("test_cf"), "k")).toBe("v");
     });
   });
 
   describe("Transaction Operations", () => {
-    test("put and get", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+    let cf: ColumnFamily;
 
-      // Put
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("put and get", () => {
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key"), Buffer.from("value"), -1);
+      txn.put(cf, b("key"), b("value"));
       txn.commit();
       txn.free();
 
-      // Get
-      const readTxn = db.beginTransaction();
-      const value = readTxn.get(cf, Buffer.from("key"));
-      expect(value.toString()).toBe("value");
-      readTxn.free();
+      expect(readValue(db, cf, "key")).toBe("value");
+    });
+
+    test("get of a missing key throws ErrNotFound", () => {
+      const txn = db.beginTransaction();
+      expect(errorCode(() => txn.get(cf, b("missing")))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      txn.free();
+    });
+
+    test("an empty value is present, not absent", () => {
+      putCommit(db, cf, [["empty", ""]]);
+      const txn = db.beginTransaction();
+      expect(txn.get(cf, b("empty")).length).toBe(0);
+      expect(txn.contains(cf, b("empty"))).toBe(true);
+      txn.free();
+    });
+
+    test("a transaction reads its own writes", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      expect(txn.get(cf, b("k")).toString()).toBe("v");
+      txn.delete(cf, b("k"));
+      expect(errorCode(() => txn.get(cf, b("k")))).toBe(ErrorCode.ErrNotFound);
+      txn.free();
     });
 
     test("delete", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [["key", "value"]]);
 
-      // Put
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key"), Buffer.from("value"), -1);
-      txn.commit();
-      txn.free();
-
-      // Delete
       const deleteTxn = db.beginTransaction();
-      deleteTxn.delete(cf, Buffer.from("key"));
+      deleteTxn.delete(cf, b("key"));
       deleteTxn.commit();
       deleteTxn.free();
 
-      // Verify deleted
-      const readTxn = db.beginTransaction();
-      expect(() => readTxn.get(cf, Buffer.from("key"))).toThrow();
-      readTxn.free();
+      expect(readValue(db, cf, "key")).toBeNull();
     });
 
     test("singleDelete makes prior put unreadable", () => {
-      db.createColumnFamily("sd_cf");
-      const cf = db.getColumnFamily("sd_cf");
+      putCommit(db, cf, [["once", "value"]]);
 
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("sd_key"), Buffer.from("sd_value"), -1);
-      txn.commit();
-      txn.free();
+      const delTxn = db.beginTransaction();
+      delTxn.singleDelete(cf, b("once"));
+      delTxn.commit();
+      delTxn.free();
 
-      const sdTxn = db.beginTransaction();
-      sdTxn.singleDelete(cf, Buffer.from("sd_key"));
-      sdTxn.commit();
-      sdTxn.free();
-
-      const readTxn = db.beginTransaction();
-      expect(() => readTxn.get(cf, Buffer.from("sd_key"))).toThrow();
-      readTxn.free();
+      expect(readValue(db, cf, "once")).toBeNull();
     });
 
     test("singleDelete on non-existent key is allowed", () => {
-      db.createColumnFamily("sd_missing_cf");
-      const cf = db.getColumnFamily("sd_missing_cf");
-
       const txn = db.beginTransaction();
-      expect(() => txn.singleDelete(cf, Buffer.from("missing"))).not.toThrow();
+      txn.singleDelete(cf, b("never-existed"));
       txn.commit();
       txn.free();
     });
 
     test("singleDelete works alongside puts in the same transaction", () => {
-      db.createColumnFamily("sd_mixed_cf");
-      const cf = db.getColumnFamily("sd_mixed_cf");
-
-      // Seed two keys
-      const seed = db.beginTransaction();
-      seed.put(cf, Buffer.from("keep"), Buffer.from("keep_v"), -1);
-      seed.put(cf, Buffer.from("drop"), Buffer.from("drop_v"), -1);
-      seed.commit();
-      seed.free();
-
-      // Mixed batch: insert a new key and single-delete an existing one
-      const mix = db.beginTransaction();
-      mix.put(cf, Buffer.from("fresh"), Buffer.from("fresh_v"), -1);
-      mix.singleDelete(cf, Buffer.from("drop"));
-      mix.commit();
-      mix.free();
-
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(cf, Buffer.from("keep")).toString()).toBe("keep_v");
-      expect(readTxn.get(cf, Buffer.from("fresh")).toString()).toBe("fresh_v");
-      expect(() => readTxn.get(cf, Buffer.from("drop"))).toThrow();
-      readTxn.free();
-    });
-
-    test("rollback", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [["a", "1"]]);
 
       const txn = db.beginTransaction();
-      txn.put(
-        cf,
-        Buffer.from("rollback_key"),
-        Buffer.from("rollback_value"),
-        -1,
-      );
-      txn.rollback();
-      txn.free();
-
-      // Verify key does not exist
-      const readTxn = db.beginTransaction();
-      expect(() => readTxn.get(cf, Buffer.from("rollback_key"))).toThrow();
-      readTxn.free();
-    });
-
-    test("multiple operations in one transaction", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key1"), Buffer.from("value1"), -1);
-      txn.put(cf, Buffer.from("key2"), Buffer.from("value2"), -1);
-      txn.put(cf, Buffer.from("key3"), Buffer.from("value3"), -1);
+      txn.put(cf, b("b"), b("2"));
+      txn.singleDelete(cf, b("a"));
       txn.commit();
       txn.free();
 
-      const readTxn = db.beginTransaction();
-      for (let i = 1; i <= 3; i++) {
-        const value = readTxn.get(cf, Buffer.from(`key${i}`));
-        expect(value.toString()).toBe(`value${i}`);
+      expect(readValue(db, cf, "a")).toBeNull();
+      expect(readValue(db, cf, "b")).toBe("2");
+    });
+
+    test("rollback", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("key"), b("value"));
+      txn.rollback();
+      txn.free();
+
+      expect(readValue(db, cf, "key")).toBeNull();
+    });
+
+    test("free without commit rolls back", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("key"), b("value"));
+      txn.free();
+      expect(readValue(db, cf, "key")).toBeNull();
+    });
+
+    test("multiple operations in one transaction", () => {
+      const txn = db.beginTransaction();
+      for (let i = 0; i < 10; i++) {
+        txn.put(cf, b(`key${i}`), b(`value${i}`));
       }
-      readTxn.free();
+      txn.commit();
+      txn.free();
+
+      for (let i = 0; i < 10; i++) {
+        expect(readValue(db, cf, `key${i}`)).toBe(`value${i}`);
+      }
+    });
+
+    test("a transaction commits several column families atomically", () => {
+      db.createColumnFamily("other");
+      const other = db.getColumnFamily("other");
+
+      const txn = db.beginTransaction();
+      txn.put(cf, b("u1"), b("alice"));
+      txn.put(other, b("o1"), b("u1"));
+      txn.commit();
+      txn.free();
+
+      expect(readValue(db, cf, "u1")).toBe("alice");
+      expect(readValue(db, other, "o1")).toBe("u1");
+    });
+
+    test("an empty key is rejected", () => {
+      const txn = db.beginTransaction();
+      expect(errorCode(() => txn.put(cf, b(""), b("v")))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      txn.free();
+    });
+
+    test("operations on a freed transaction throw", () => {
+      const txn = db.beginTransaction();
+      txn.free();
+      expect(() => txn.put(cf, b("k"), b("v"))).toThrow(
+        "Transaction has been freed",
+      );
+    });
+  });
+
+  describe("Non-tracking Reads", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [["k", "v1"]]);
+    });
+
+    test("getNoTrack returns the value", () => {
+      const txn = db.beginTransaction();
+      expect(txn.getNoTrack(cf, b("k")).toString()).toBe("v1");
+      expect(errorCode(() => txn.getNoTrack(cf, b("missing")))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      txn.free();
+    });
+
+    test("contains reports presence and absence", () => {
+      const txn = db.beginTransaction();
+      expect(txn.contains(cf, b("k"))).toBe(true);
+      expect(txn.contains(cf, b("missing"))).toBe(false);
+      txn.free();
+    });
+
+    test("a tracked read conflicts at repeatable read, a non-tracked one does not", () => {
+      const run = (read: (t: Transaction) => void): ErrorCode | undefined => {
+        const txn = db.beginTransactionWithIsolation(
+          IsolationLevel.RepeatableRead,
+        );
+        read(txn);
+        putCommit(db, cf, [["k", "changed"]]);
+        txn.put(cf, b("other"), b("x"));
+        const code = errorCode(() => txn.commit());
+        txn.free();
+        return code;
+      };
+
+      expect(run((t) => t.get(cf, b("k")))).toBe(ErrorCode.ErrConflict);
+      expect(run((t) => t.getNoTrack(cf, b("k")))).toBeUndefined();
+      expect(run((t) => t.contains(cf, b("k")))).toBeUndefined();
+    });
+  });
+
+  describe("TTL", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("ttl is relative seconds and getTtl reports the absolute expiry", () => {
+      const before = Math.floor(Date.now() / 1000);
+      const txn = db.beginTransaction();
+      txn.put(cf, b("session"), b("token"), 60);
+      txn.put(cf, b("forever"), b("v"));
+      txn.put(cf, b("negative"), b("v"), -1);
+      txn.commit();
+      txn.free();
+
+      const read = db.beginTransaction();
+      const expiry = read.getTtl(cf, b("session"));
+      expect(expiry).not.toBeNull();
+      expect(expiry!).toBeGreaterThanOrEqual(before + 59);
+      expect(expiry!).toBeLessThanOrEqual(before + 62);
+      expect(read.getTtl(cf, b("forever"))).toBeNull();
+      expect(read.getTtl(cf, b("negative"))).toBeNull();
+      expect(errorCode(() => read.getTtl(cf, b("missing")))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      read.free();
+    });
+
+    test("getTtl sees the transaction's own pending write", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"), 120);
+      expect(txn.getTtl(cf, b("k"))).not.toBeNull();
+      txn.free();
+    });
+
+    test("an expired key reads as absent", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("short"), b("v"), 1);
+      txn.put(cf, b("long"), b("v"), 3600);
+      txn.commit();
+      txn.free();
+
+      expect(readValue(db, cf, "short")).toBe("v");
+      // the engine checks expiry against a one-second clock
+      sleep(3500);
+      expect(readValue(db, cf, "short")).toBeNull();
+      expect(readValue(db, cf, "long")).toBe("v");
+    });
+
+    test("iterator ttl reports the current entry's expiry", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("a"), b("v"), 600);
+      txn.put(cf, b("b"), b("v"));
+      txn.commit();
+      txn.free();
+
+      const read = db.beginTransaction();
+      const iter = read.newIterator(cf);
+      iter.seekToFirst();
+      expect(iter.key().toString()).toBe("a");
+      expect(iter.ttl()).toBeGreaterThan(Math.floor(Date.now() / 1000));
+      iter.next();
+      expect(iter.key().toString()).toBe("b");
+      expect(iter.ttl()).toBeNull();
+      iter.next();
+      expect(iter.isValid()).toBe(false);
+      expect(errorCode(() => iter.ttl())).toBe(ErrorCode.ErrNotFound);
+      iter.free();
+      read.free();
+    });
+  });
+
+  describe("Range and Prefix Deletes", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [
+        ["a", "1"],
+        ["b", "2"],
+        ["c", "3"],
+        ["d", "4"],
+        ["user:1", "x"],
+        ["user:2", "y"],
+        ["users", "z"],
+      ]);
+    });
+
+    test("deleteRange removes [lo, hi)", () => {
+      const txn = db.beginTransaction();
+      txn.deleteRange(cf, b("b"), b("d"));
+      txn.commit();
+      txn.free();
+
+      const read = db.beginTransaction();
+      expect(scanKeys(read, cf)).toEqual(["a", "d", "user:1", "user:2", "users"]);
+      read.free();
+    });
+
+    test("deleteRange with no upper bound runs to the end", () => {
+      const txn = db.beginTransaction();
+      txn.deleteRange(cf, b("c"), null);
+      txn.commit();
+      txn.free();
+
+      const read = db.beginTransaction();
+      expect(scanKeys(read, cf)).toEqual(["a", "b"]);
+      read.free();
+    });
+
+    test("deletePrefix removes every key under the prefix", () => {
+      const txn = db.beginTransaction();
+      txn.deletePrefix(cf, b("user:"));
+      txn.commit();
+      txn.free();
+
+      const read = db.beginTransaction();
+      expect(scanKeys(read, cf)).toEqual(["a", "b", "c", "d", "users"]);
+      read.free();
+    });
+
+    test("a later write inside a deleted range survives", () => {
+      const txn = db.beginTransaction();
+      txn.deleteRange(cf, b("a"), b("z"));
+      txn.put(cf, b("b"), b("new"));
+      txn.commit();
+      txn.free();
+
+      expect(readValue(db, cf, "b")).toBe("new");
+      expect(readValue(db, cf, "a")).toBeNull();
+    });
+
+    test("invalid bounds are rejected", () => {
+      const txn = db.beginTransaction();
+      const tooLong = Buffer.alloc(TDB_MAX_RANGE_BOUND_SIZE + 1, 0x61);
+      expect(errorCode(() => txn.deleteRange(cf, b(""), b("z")))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      expect(errorCode(() => txn.deleteRange(cf, tooLong, null))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      expect(errorCode(() => txn.deletePrefix(cf, b("")))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      expect(errorCode(() => txn.deletePrefix(cf, tooLong))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      txn.free();
     });
   });
 
   describe("Savepoints", () => {
-    test("savepoint and rollback to savepoint", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
       db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
 
+    test("savepoint and rollback to savepoint", () => {
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key1"), Buffer.from("value1"), -1);
-
+      txn.put(cf, b("key1"), b("value1"));
       txn.savepoint("sp1");
-      txn.put(cf, Buffer.from("key2"), Buffer.from("value2"), -1);
-
-      // Rollback to savepoint - key2 is discarded, key1 remains
+      txn.put(cf, b("key2"), b("value2"));
       txn.rollbackToSavepoint("sp1");
-
-      txn.put(cf, Buffer.from("key3"), Buffer.from("value3"), -1);
       txn.commit();
       txn.free();
 
-      // Verify results
-      const readTxn = db.beginTransaction();
+      expect(readValue(db, cf, "key1")).toBe("value1");
+      expect(readValue(db, cf, "key2")).toBeNull();
+    });
 
-      // key1 should exist
-      expect(readTxn.get(cf, Buffer.from("key1")).toString()).toBe("value1");
+    test("release savepoint keeps the writes", () => {
+      const txn = db.beginTransaction();
+      txn.savepoint("sp");
+      txn.put(cf, b("k"), b("v"));
+      txn.releaseSavepoint("sp");
+      expect(errorCode(() => txn.rollbackToSavepoint("sp"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      txn.commit();
+      txn.free();
 
-      // key2 should not exist (rolled back)
-      expect(() => readTxn.get(cf, Buffer.from("key2"))).toThrow();
+      expect(readValue(db, cf, "k")).toBe("v");
+    });
 
-      // key3 should exist
-      expect(readTxn.get(cf, Buffer.from("key3")).toString()).toBe("value3");
-
-      readTxn.free();
+    test("unknown savepoints throw ErrNotFound", () => {
+      const txn = db.beginTransaction();
+      expect(errorCode(() => txn.rollbackToSavepoint("nope"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      expect(errorCode(() => txn.releaseSavepoint("nope"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      txn.free();
     });
   });
 
   describe("Iterator", () => {
-    test("forward iteration", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
       db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [
+        ["key1", "value1"],
+        ["key2", "value2"],
+        ["key3", "value3"],
+        ["key4", "value4"],
+        ["key5", "value5"],
+      ]);
+    });
 
-      // Insert data
+    test("forward iteration", () => {
       const txn = db.beginTransaction();
-      for (let i = 0; i < 10; i++) {
-        const key = `key${i.toString().padStart(2, "0")}`;
-        const value = `value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      // Forward iteration
-      const readTxn = db.beginTransaction();
-      const iter = readTxn.newIterator(cf);
+      const iter = txn.newIterator(cf);
       iter.seekToFirst();
 
       let count = 0;
       while (iter.isValid()) {
-        const key = iter.key();
-        const value = iter.value();
-        expect(key.length).toBeGreaterThan(0);
-        expect(value.length).toBeGreaterThan(0);
+        expect(iter.key().toString()).toBe(`key${count + 1}`);
+        expect(iter.value().toString()).toBe(`value${count + 1}`);
         count++;
         iter.next();
       }
-      expect(count).toBe(10);
+      expect(count).toBe(5);
 
       iter.free();
-      readTxn.free();
+      txn.free();
     });
 
     test("backward iteration", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
-
-      // Insert data
       const txn = db.beginTransaction();
-      for (let i = 0; i < 10; i++) {
-        const key = `key${i.toString().padStart(2, "0")}`;
-        const value = `value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      // Backward iteration
-      const readTxn = db.beginTransaction();
-      const iter = readTxn.newIterator(cf);
+      const iter = txn.newIterator(cf);
       iter.seekToLast();
+
+      const keys: string[] = [];
+      while (iter.isValid()) {
+        keys.push(iter.key().toString());
+        iter.prev();
+      }
+      expect(keys).toEqual(["key5", "key4", "key3", "key2", "key1"]);
+
+      iter.free();
+      txn.free();
+    });
+
+    test("seek and seekForPrev", () => {
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(cf);
+
+      iter.seek(b("key25"));
+      expect(iter.key().toString()).toBe("key3");
+
+      iter.seekForPrev(b("key25"));
+      expect(iter.key().toString()).toBe("key2");
+
+      iter.free();
+      txn.free();
+    });
+
+    test("positioning past either end leaves the iterator invalid", () => {
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(cf);
+
+      expect(() => iter.seek(b("zzz"))).not.toThrow();
+      expect(iter.isValid()).toBe(false);
+      expect(errorCode(() => iter.key())).toBe(ErrorCode.ErrNotFound);
+
+      expect(() => iter.seekForPrev(b("a"))).not.toThrow();
+      expect(iter.isValid()).toBe(false);
+
+      iter.free();
+      txn.free();
+    });
+
+    test("an empty column family iterates nothing", () => {
+      db.createColumnFamily("empty");
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(db.getColumnFamily("empty"));
+      expect(() => iter.seekToFirst()).not.toThrow();
+      expect(iter.isValid()).toBe(false);
+      expect(() => iter.seekToLast()).not.toThrow();
+      expect(iter.isValid()).toBe(false);
+      iter.free();
+      txn.free();
+    });
+
+    test("keyValue returns both key and value", () => {
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(cf);
+      iter.seekToFirst();
 
       let count = 0;
       while (iter.isValid()) {
-        const key = iter.key();
-        const value = iter.value();
-        expect(key.length).toBeGreaterThan(0);
-        expect(value.length).toBeGreaterThan(0);
+        const kv = iter.keyValue();
+        expect(kv.key.equals(iter.key())).toBe(true);
+        expect(kv.value.equals(iter.value())).toBe(true);
         count++;
-        iter.prev();
+        iter.next();
       }
-      expect(count).toBe(10);
+      expect(count).toBe(5);
 
       iter.free();
-      readTxn.free();
+      txn.free();
+    });
+
+    test("an iterator sees the transaction's own uncommitted writes", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("key0"), b("value0"));
+      txn.delete(cf, b("key3"));
+      expect(scanKeys(txn, cf)).toEqual(["key0", "key1", "key2", "key4", "key5"]);
+      txn.free();
+    });
+
+    test("a freed iterator is invalid and throws on use", () => {
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(cf);
+      iter.free();
+      expect(iter.isValid()).toBe(false);
+      expect(() => iter.seekToFirst()).toThrow("Iterator has been freed");
+      txn.free();
+    });
+
+    test("resetting the transaction detaches an open iterator", () => {
+      const txn = db.beginTransaction();
+      const iter = txn.newIterator(cf);
+      iter.seekToFirst();
+      expect(iter.isValid()).toBe(true);
+
+      txn.reset(IsolationLevel.ReadCommitted);
+      expect(iter.isValid()).toBe(false);
+      expect(errorCode(() => iter.seekToFirst())).toBe(ErrorCode.ErrInvalidArgs);
+      expect(errorCode(() => iter.key())).toBe(ErrorCode.ErrInvalidArgs);
+      iter.free();
+      txn.free();
+    });
+
+    test("range iterator scans inside its bounds", () => {
+      db.createColumnFamily("ranged");
+      const ranged = db.getColumnFamily("ranged");
+      const pairs: Array<[string, string]> = [];
+      for (let i = 0; i < 50; i++) {
+        pairs.push([`k${String(i).padStart(3, "0")}`, `v${i}`]);
+      }
+      putCommit(db, ranged, pairs);
+      db.flushMemtable();
+
+      const txn = db.beginTransaction();
+      const iter = txn.newRangeIterator(ranged, b("k010"), b("k019"));
+      iter.seek(b("k010"));
+      const keys: string[] = [];
+      while (iter.isValid()) {
+        const key = iter.key().toString();
+        if (key > "k019") break;
+        keys.push(key);
+        iter.next();
+      }
+      expect(keys.length).toBe(10);
+      expect(keys[0]).toBe("k010");
+      expect(keys[9]).toBe("k019");
+      iter.free();
+      txn.free();
     });
   });
 
   describe("Isolation Levels", () => {
-    test("begin transaction with different isolation levels", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("begin transaction with every isolation level", () => {
       const levels = [
         IsolationLevel.ReadUncommitted,
         IsolationLevel.ReadCommitted,
@@ -338,825 +774,1364 @@ describe("TidesDB", () => {
 
       for (const level of levels) {
         const txn = db.beginTransactionWithIsolation(level);
+        txn.put(cf, b(`k${level}`), b("v"));
+        txn.commit();
         txn.free();
+        expect(readValue(db, cf, `k${level}`)).toBe("v");
       }
+    });
+
+    test("an invalid isolation level is rejected", () => {
+      expect(
+        errorCode(() =>
+          db.beginTransactionWithIsolation(99 as IsolationLevel),
+        ),
+      ).toBe(ErrorCode.ErrInvalidArgs);
+    });
+
+    test("readSnapshot follows the isolation level", () => {
+      const ru = db.beginTransactionWithIsolation(
+        IsolationLevel.ReadUncommitted,
+      );
+      expect(ru.readSnapshot()).toBe(2n ** 64n - 1n);
+      ru.free();
+
+      const rc = db.beginTransaction();
+      const rr = db.beginTransactionWithIsolation(IsolationLevel.RepeatableRead);
+      const rcBefore = rc.readSnapshot();
+      const rrBefore = rr.readSnapshot();
+      putCommit(db, cf, [["k", "v"]]);
+      expect(rc.readSnapshot()).toBeGreaterThan(rcBefore);
+      expect(rr.readSnapshot()).toBe(rrBefore);
+      rc.free();
+      rr.free();
+    });
+
+    test("repeatable read does not see later commits", () => {
+      putCommit(db, cf, [["k", "v1"]]);
+      const rr = db.beginTransactionWithIsolation(IsolationLevel.RepeatableRead);
+      const rc = db.beginTransactionWithIsolation(IsolationLevel.ReadCommitted);
+      putCommit(db, cf, [["k", "v2"]]);
+      expect(rr.get(cf, b("k")).toString()).toBe("v1");
+      expect(rc.get(cf, b("k")).toString()).toBe("v2");
+      rr.free();
+      rc.free();
+    });
+
+    test("beginTransactionCf uses the column family's default isolation", () => {
+      db.createColumnFamily("rr", {
+        defaultIsolationLevel: IsolationLevel.RepeatableRead,
+      });
+      const rrCf = db.getColumnFamily("rr");
+      const txn = db.beginTransactionCf(rrCf);
+      const seq = txn.readSnapshot();
+      putCommit(db, rrCf, [["k", "v"]]);
+      expect(txn.readSnapshot()).toBe(seq);
+      expect(txn.contains(rrCf, b("k"))).toBe(false);
+      txn.free();
+    });
+
+    test("snapshot isolation refuses a write-write conflict", () => {
+      putCommit(db, cf, [["counter", "0"]]);
+      const t1 = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      const t2 = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      t1.put(cf, b("counter"), b("1"));
+      t2.put(cf, b("counter"), b("2"));
+      t1.commit();
+      expect(errorCode(() => t2.commit())).toBe(ErrorCode.ErrConflict);
+      t1.free();
+      t2.free();
+      expect(readValue(db, cf, "counter")).toBe("1");
+      expect(db.getDbStats().txnConflicts).toBeGreaterThanOrEqual(1);
     });
   });
 
-  describe("Column Family Configuration", () => {
-    test("create column family with custom config", () => {
-      db.createColumnFamily("custom_cf", {
-        writeBufferSize: 128 * 1024 * 1024,
-        levelSizeRatio: 10,
-        minLevels: 5,
-        compressionAlgorithm: CompressionAlgorithm.Lz4Compression,
-        enableBloomFilter: true,
-        bloomFpr: 0.01,
-        enableBlockIndexes: true,
-        syncMode: SyncMode.Interval,
-        syncIntervalUs: 128000,
-        defaultIsolationLevel: IsolationLevel.ReadCommitted,
-      });
+  describe("Latest Reads and Write Base", () => {
+    let cf: ColumnFamily;
 
-      const cf = db.getColumnFamily("custom_cf");
-      expect(cf.name).toBe("custom_cf");
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [["row", "v1"]]);
     });
 
-    test("create column family with B+tree format", () => {
-      db.createColumnFamily("btree_cf", {
-        useBtree: true,
-        enableBloomFilter: true,
-        bloomFpr: 0.01,
-      });
+    // A snapshot transaction that read "row" before another commit wrote it.
+    function staleWriter(): Transaction {
+      const txn = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      expect(txn.get(cf, b("row")).toString()).toBe("v1");
+      return txn;
+    }
 
-      const cf = db.getColumnFamily("btree_cf");
-      expect(cf.name).toBe("btree_cf");
+    test("getLatest returns the newest committed version and a sequence", () => {
+      const txn = staleWriter();
+      putCommit(db, cf, [["row", "v2"]]);
 
-      // Insert some data and verify stats include B+tree fields
+      expect(txn.get(cf, b("row")).toString()).toBe("v1");
+      const latest = txn.getLatest(cf, b("row"));
+      expect(latest.value!.toString()).toBe("v2");
+      expect(typeof latest.seq).toBe("bigint");
+      expect(latest.seq).toBeGreaterThan(0n);
+      expect(latest.seq).toBeLessThanOrEqual(db.getDbStats().globalSeq);
+      txn.free();
+    });
+
+    test("getLatest of an absent key returns null with a sequence", () => {
+      const txn = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      const latest = txn.getLatest(cf, b("missing"));
+      expect(latest.value).toBeNull();
+      expect(typeof latest.seq).toBe("bigint");
+      txn.free();
+    });
+
+    test("getLatest returns the transaction's own write", () => {
+      const txn = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      txn.put(cf, b("row"), b("mine"));
+      expect(txn.getLatest(cf, b("row")).value!.toString()).toBe("mine");
+      txn.free();
+    });
+
+    test("below snapshot isolation getLatest is a get with sequence 0", () => {
       const txn = db.beginTransaction();
-      for (let i = 0; i < 10; i++) {
-        const key = `btree_key${i}`;
-        const value = `btree_value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
+      const latest = txn.getLatest(cf, b("row"));
+      expect(latest.value!.toString()).toBe("v1");
+      expect(latest.seq).toBe(0n);
+      txn.free();
+    });
+
+    test("without a write base the stale snapshot commit conflicts", () => {
+      const txn = staleWriter();
+      putCommit(db, cf, [["row", "v2"]]);
+      txn.put(cf, b("row"), b("v3"));
+      expect(errorCode(() => txn.commit())).toBe(ErrorCode.ErrConflict);
+      txn.free();
+      expect(readValue(db, cf, "row")).toBe("v2");
+    });
+
+    test("a snapshot commit succeeds after setWriteBase where it would otherwise conflict", () => {
+      const txn = staleWriter();
+      putCommit(db, cf, [["row", "v2"]]);
+
+      const latest = txn.getLatest(cf, b("row"));
+      expect(latest.value!.toString()).toBe("v2");
+      txn.put(cf, b("row"), b("v3"));
+      txn.setWriteBase(cf, b("row"), latest.seq);
+      expect(() => txn.commit()).not.toThrow();
       txn.free();
 
-      const stats = cf.getStats();
-      expect(stats.useBtree).toBe(true);
+      expect(readValue(db, cf, "row")).toBe("v3");
     });
 
-    test("create column family with block-based format (default)", () => {
-      db.createColumnFamily("block_cf", {
-        useBtree: false,
-      });
+    test("a commit later than the write base still conflicts", () => {
+      const txn = staleWriter();
+      putCommit(db, cf, [["row", "v2"]]);
 
-      const cf = db.getColumnFamily("block_cf");
-      const stats = cf.getStats();
-      expect(stats.useBtree).toBe(false);
-      expect(stats.btreeTotalNodes).toBeUndefined();
-      expect(stats.btreeMaxHeight).toBeUndefined();
-      expect(stats.btreeAvgHeight).toBeUndefined();
+      const latest = txn.getLatest(cf, b("row"));
+      putCommit(db, cf, [["row", "v2b"]]);
+      txn.put(cf, b("row"), b("v3"));
+      txn.setWriteBase(cf, b("row"), latest.seq);
+      expect(errorCode(() => txn.commit())).toBe(ErrorCode.ErrConflict);
+      txn.free();
+
+      expect(readValue(db, cf, "row")).toBe("v2b");
+    });
+
+    test("a write base above what has committed is refused", () => {
+      const txn = staleWriter();
+      txn.getLatest(cf, b("row"));
+      txn.put(cf, b("row"), b("v3"));
+      const above = db.getDbStats().globalSeq + 1000n;
+      expect(errorCode(() => txn.setWriteBase(cf, b("row"), above))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      txn.free();
+    });
+
+    test("getLatest and setWriteBase reject an empty key", () => {
+      const txn = db.beginTransactionWithIsolation(IsolationLevel.Snapshot);
+      expect(errorCode(() => txn.getLatest(cf, b("")))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      expect(errorCode(() => txn.setWriteBase(cf, b(""), 0n))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      txn.free();
     });
   });
 
-  describe("Clone Column Family", () => {
-    test("clone column family copies data", () => {
-      db.createColumnFamily("source_cf");
-      const cf = db.getColumnFamily("source_cf");
+  describe("Snapshots and Point-in-Time Reads", () => {
+    let cf: ColumnFamily;
 
-      // Insert data into source
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+      putCommit(db, cf, [["k", "old"]]);
+    });
+
+    test("a transaction begun at a snapshot reads as of the snapshot", () => {
+      const snap = db.createSnapshot();
+      expect(typeof snap.seq).toBe("bigint");
+      expect(snap.seq).toBeGreaterThan(0n);
+
+      putCommit(db, cf, [
+        ["k", "new"],
+        ["added", "x"],
+      ]);
+
+      const txn = db.beginTransactionAtSnapshot(snap);
+      expect(txn.get(cf, b("k")).toString()).toBe("old");
+      expect(txn.contains(cf, b("added"))).toBe(false);
+      expect(txn.readSnapshot()).toBe(snap.seq);
+      txn.free();
+      snap.release();
+
+      expect(readValue(db, cf, "k")).toBe("new");
+    });
+
+    test("min snapshot sequence reflects a held snapshot", () => {
+      const snap = db.createSnapshot();
+      const txn = db.beginTransactionAtSnapshot(snap);
+      putCommit(db, cf, [["k", "new"]]);
+      expect(db.getDbStats().minSnapshotSeq).toBeLessThanOrEqual(snap.seq);
+      txn.free();
+      snap.release();
+    });
+
+    test("a released snapshot throws on use", () => {
+      const snap = db.createSnapshot();
+      snap.release();
+      expect(() => snap.seq).toThrow("Snapshot has been released");
+      expect(() => snap.release()).not.toThrow();
+    });
+
+    test("beginTransactionAtSeq reads at a held sequence", () => {
+      const holder = db.beginTransactionWithIsolation(
+        IsolationLevel.RepeatableRead,
+      );
+      const seq = holder.readSnapshot();
+
+      putCommit(db, cf, [["k", "new"]]);
+      expect(db.oldestReadableSeq()).toBeLessThanOrEqual(seq);
+
+      const at = db.beginTransactionAtSeq(seq);
+      expect(at.get(cf, b("k")).toString()).toBe("old");
+      at.free();
+      holder.free();
+    });
+
+    test("oldestReadableSeq is a bigint", () => {
+      expect(typeof db.oldestReadableSeq()).toBe("bigint");
+    });
+  });
+
+  describe("Transaction Lifecycle", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("state follows the transaction", () => {
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key1"), Buffer.from("value1"), -1);
-      txn.put(cf, Buffer.from("key2"), Buffer.from("value2"), -1);
+      expect(txn.state()).toBe(TxnState.Active);
+      txn.put(cf, b("k"), b("v"));
       txn.commit();
+      expect(txn.state()).toBe(TxnState.Committed);
       txn.free();
 
-      // Clone the column family
-      db.cloneColumnFamily("source_cf", "cloned_cf");
-
-      // Verify cloned data exists
-      const clonedCf = db.getColumnFamily("cloned_cf");
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(clonedCf, Buffer.from("key1")).toString()).toBe(
-        "value1",
-      );
-      expect(readTxn.get(clonedCf, Buffer.from("key2")).toString()).toBe(
-        "value2",
-      );
-      readTxn.free();
+      const rolled = db.beginTransaction();
+      rolled.rollback();
+      expect(rolled.state()).toBe(TxnState.Aborted);
+      rolled.free();
     });
 
-    test("clone is independent from source", () => {
-      db.createColumnFamily("source_cf");
-      const cf = db.getColumnFamily("source_cf");
-
-      // Insert data into source
+    test("requestAbort fails the next operation with ErrTxnAborted", () => {
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("key1"), Buffer.from("value1"), -1);
+      txn.put(cf, b("k"), b("v"));
+      txn.requestAbort();
+      expect(errorCode(() => txn.commit())).toBe(ErrorCode.ErrTxnAborted);
+      expect(txn.state()).toBe(TxnState.Aborted);
+      txn.free();
+      expect(readValue(db, cf, "k")).toBeNull();
+    });
+
+    test("requestAbort on a committed transaction does nothing", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      txn.commit();
+      txn.requestAbort();
+      expect(txn.state()).toBe(TxnState.Committed);
+      txn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
+    });
+
+    test("setTimeout expires the transaction", () => {
+      const txn = db.beginTransaction();
+      txn.setTimeout(1);
+      txn.put(cf, b("k"), b("v"));
+      // deadlines are checked against the engine's one-second clock
+      sleep(3500);
+      expect(errorCode(() => txn.commit())).toBe(ErrorCode.ErrTxnExpired);
+      txn.free();
+      expect(readValue(db, cf, "k")).toBeNull();
+    });
+
+    test("setTimeout with zero clears the timeout", () => {
+      const txn = db.beginTransaction();
+      txn.setTimeout(3600);
+      txn.setTimeout(0);
+      txn.put(cf, b("k"), b("v"));
       txn.commit();
       txn.free();
-
-      // Clone
-      db.cloneColumnFamily("source_cf", "cloned_cf");
-
-      // Write new data to source only
-      const writeTxn = db.beginTransaction();
-      writeTxn.put(cf, Buffer.from("key2"), Buffer.from("value2"), -1);
-      writeTxn.commit();
-      writeTxn.free();
-
-      // Verify clone does not have the new key
-      const clonedCf = db.getColumnFamily("cloned_cf");
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(clonedCf, Buffer.from("key1")).toString()).toBe(
-        "value1",
-      );
-      expect(() => readTxn.get(clonedCf, Buffer.from("key2"))).toThrow();
-      readTxn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
     });
 
-    test("clone non-existent column family throws", () => {
-      expect(() => db.cloneColumnFamily("nonexistent", "dest")).toThrow();
+    test("setTimeout on a resolved transaction is rejected", () => {
+      const txn = db.beginTransaction();
+      txn.commit();
+      expect(errorCode(() => txn.setTimeout(5))).toBe(ErrorCode.ErrInvalidArgs);
+      txn.free();
     });
 
-    test("clone to existing name throws", () => {
-      db.createColumnFamily("source_cf");
-      db.createColumnFamily("existing_cf");
-      expect(() => db.cloneColumnFamily("source_cf", "existing_cf")).toThrow();
+    test("database txnTimeoutSeconds expires a transaction", () => {
+      db.close();
+      db = TidesDB.open({
+        dbPath: tempDir,
+        logLevel: LogLevel.Warn,
+        txnTimeoutSeconds: 1,
+      });
+      const tcf = db.getColumnFamily("test_cf");
+      const txn = db.beginTransaction();
+      txn.put(tcf, b("k"), b("v"));
+      sleep(3500);
+      expect(errorCode(() => txn.commit())).toBe(ErrorCode.ErrTxnExpired);
+      txn.free();
     });
   });
 
   describe("Transaction Reset", () => {
-    test("reset after commit and reuse", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
       db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
 
+    test("reset after commit and reuse", () => {
       const txn = db.beginTransaction();
-
-      // First batch
-      txn.put(cf, Buffer.from("reset_key1"), Buffer.from("reset_value1"), -1);
+      txn.put(cf, b("key1"), b("value1"));
       txn.commit();
 
-      // Reset instead of free + begin
       txn.reset(IsolationLevel.ReadCommitted);
-
-      // Second batch using the same transaction
-      txn.put(cf, Buffer.from("reset_key2"), Buffer.from("reset_value2"), -1);
+      txn.put(cf, b("key2"), b("value2"));
       txn.commit();
-
       txn.free();
 
-      // Verify both keys exist
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(cf, Buffer.from("reset_key1")).toString()).toBe(
-        "reset_value1",
-      );
-      expect(readTxn.get(cf, Buffer.from("reset_key2")).toString()).toBe(
-        "reset_value2",
-      );
-      readTxn.free();
+      expect(readValue(db, cf, "key1")).toBe("value1");
+      expect(readValue(db, cf, "key2")).toBe("value2");
     });
 
     test("reset after rollback and reuse", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
-
       const txn = db.beginTransaction();
-
-      // First batch - rollback
-      txn.put(cf, Buffer.from("rolled_back_key"), Buffer.from("value"), -1);
+      txn.put(cf, b("discarded"), b("value"));
       txn.rollback();
 
-      // Reset and do new work
       txn.reset(IsolationLevel.ReadCommitted);
-
-      txn.put(
-        cf,
-        Buffer.from("after_reset_key"),
-        Buffer.from("after_reset_value"),
-        -1,
-      );
+      txn.put(cf, b("kept"), b("value"));
       txn.commit();
-
       txn.free();
 
-      // Verify rolled back key does not exist, but reset key does
-      const readTxn = db.beginTransaction();
-      expect(() => readTxn.get(cf, Buffer.from("rolled_back_key"))).toThrow();
-      expect(readTxn.get(cf, Buffer.from("after_reset_key")).toString()).toBe(
-        "after_reset_value",
-      );
-      readTxn.free();
+      expect(readValue(db, cf, "discarded")).toBeNull();
+      expect(readValue(db, cf, "kept")).toBe("value");
     });
 
-    test("reset with different isolation level", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
-
-      // Begin with default isolation
+    test("reset with a different isolation level", () => {
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("iso_key1"), Buffer.from("iso_value1"), -1);
       txn.commit();
-
-      // Reset with a different isolation level
-      txn.reset(IsolationLevel.Serializable);
-
-      txn.put(cf, Buffer.from("iso_key2"), Buffer.from("iso_value2"), -1);
-      txn.commit();
-
+      txn.reset(IsolationLevel.RepeatableRead);
+      const seq = txn.readSnapshot();
+      putCommit(db, cf, [["k", "v"]]);
+      expect(txn.readSnapshot()).toBe(seq);
       txn.free();
+    });
 
-      // Verify both keys exist
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(cf, Buffer.from("iso_key1")).toString()).toBe(
-        "iso_value1",
+    test("reset to an invalid isolation level is refused and leaves the transaction usable", () => {
+      const txn = db.beginTransaction();
+      expect(errorCode(() => txn.reset(7 as IsolationLevel))).toBe(
+        ErrorCode.ErrInvalidArgs,
       );
-      expect(readTxn.get(cf, Buffer.from("iso_key2")).toString()).toBe(
-        "iso_value2",
-      );
-      readTxn.free();
+      txn.put(cf, b("k"), b("v"));
+      txn.commit();
+      txn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
+    });
+
+    test("reset clears a pending abort request", () => {
+      const txn = db.beginTransaction();
+      txn.requestAbort();
+      txn.reset(IsolationLevel.ReadCommitted);
+      txn.put(cf, b("k"), b("v"));
+      txn.commit();
+      txn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
     });
   });
 
-  describe("Checkpoint", () => {
-    // Use relative paths for checkpoint tests to avoid a Windows bug in the
-    // C library's tidesdb_checkpoint_ensure_parent_dir: it fails to stat/mkdir
-    // the drive-letter component (e.g. "C:") of absolute paths.  Other bindings
-    // (Go, Lua) also use relative paths.  Both DB and checkpoint must be on the
-    // same volume for hard links, so the DB is also opened from a relative path.
-    let cpDb: TidesDB;
-    let cpDbDir: string;
+  describe("Two-Phase Commit", () => {
+    let cf: ColumnFamily;
 
     beforeEach(() => {
-      cpDbDir = `tidesdb-cp-test-${Date.now()}`;
-      cpDb = TidesDB.open({
-        dbPath: cpDbDir,
-        numFlushThreads: 2,
-        numCompactionThreads: 2,
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("prepare then commitPrepared makes the writes visible", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      txn.prepare("xid-1");
+      expect(txn.state()).toBe(TxnState.Prepared);
+      expect(readValue(db, cf, "k")).toBeNull();
+
+      txn.commitPrepared();
+      expect(txn.state()).toBe(TxnState.Committed);
+      txn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
+    });
+
+    test("prepare then rollbackPrepared discards the writes", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      txn.prepare(b("xid-2"));
+      txn.rollbackPrepared();
+      expect(txn.state()).toBe(TxnState.Aborted);
+      txn.free();
+      expect(readValue(db, cf, "k")).toBeNull();
+    });
+
+    test("commitPrepared on an unprepared transaction is rejected", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      expect(errorCode(() => txn.commitPrepared())).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      expect(errorCode(() => txn.rollbackPrepared())).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+      txn.free();
+    });
+
+    test("an empty xid is rejected", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      expect(errorCode(() => txn.prepare(""))).toBe(ErrorCode.ErrInvalidArgs);
+      txn.free();
+    });
+
+    test("a prepared transaction ignores requestAbort", () => {
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      txn.prepare("xid-abort");
+      txn.requestAbort();
+      txn.commitPrepared();
+      txn.free();
+      expect(readValue(db, cf, "k")).toBe("v");
+    });
+
+    test("recoverPrepared lists in-doubt transactions after a reopen", () => {
+      expect(db.recoverPrepared()).toEqual([]);
+
+      const commitMe = db.beginTransaction();
+      commitMe.put(cf, b("a"), b("1"));
+      commitMe.prepare("xid-commit");
+      commitMe.free();
+
+      const rollMe = db.beginTransaction();
+      rollMe.put(cf, b("b"), b("2"));
+      rollMe.prepare("xid-rollback");
+      rollMe.free();
+
+      reopen();
+      const rcf = db.getColumnFamily("test_cf");
+      const prepared = db.recoverPrepared();
+      expect(prepared.map((p) => p.xid.toString()).sort()).toEqual([
+        "xid-commit",
+        "xid-rollback",
+      ]);
+      for (const p of prepared) {
+        expect(p.txn.state()).toBe(TxnState.Prepared);
+        if (p.xid.toString() === "xid-commit") {
+          p.txn.commitPrepared();
+        } else {
+          p.txn.rollbackPrepared();
+        }
+        p.txn.free();
+      }
+
+      expect(readValue(db, rcf, "a")).toBe("1");
+      expect(readValue(db, rcf, "b")).toBeNull();
+
+      reopen();
+      expect(db.recoverPrepared()).toEqual([]);
+    });
+  });
+
+  describe("Column Family Configuration", () => {
+    test("defaults come from the library", () => {
+      const cfg = defaultColumnFamilyConfig();
+      expect(cfg.levelSizeRatio).toBeGreaterThan(1);
+      expect(cfg.minLevels).toBeGreaterThan(0);
+      expect(cfg.enableBloomFilter).toBe(true);
+      expect(cfg.bloomFpr).toBeGreaterThan(0);
+      expect(cfg.bloomFpr).toBeLessThan(1);
+      expect(cfg.defaultIsolationLevel).toBe(IsolationLevel.ReadCommitted);
+      expect(cfg.encodingPipeline).toEqual([]);
+      expect(typeof cfg.keepValuesInline).toBe("boolean");
+      expect(cfg.btreeKlogBlockSize).toBeGreaterThan(0);
+      expect(cfg.tombstoneDensityTrigger).toBeGreaterThanOrEqual(0);
+      expect(cfg.tombstoneDensityMinEntries).toBeGreaterThanOrEqual(0);
+    });
+
+    test("a custom config round-trips through getStats", () => {
+      db.createColumnFamily("custom", {
+        levelSizeRatio: 8,
+        minLevels: 3,
+        dividingLevelOffset: 2,
+        keepValuesInline: true,
+        btreeKlogBlockSize: 8192,
+        enableBloomFilter: true,
+        bloomFpr: 0.005,
+        defaultIsolationLevel: IsolationLevel.Snapshot,
+        l1FileCountTrigger: 6,
+        tombstoneDensityTrigger: 0.3,
+        tombstoneDensityMinEntries: 512,
+      });
+      const config = db.getColumnFamily("custom").getStats().config;
+      expect(config).toEqual({
+        levelSizeRatio: 8,
+        minLevels: 3,
+        dividingLevelOffset: 2,
+        keepValuesInline: true,
+        btreeKlogBlockSize: 8192,
+        encodingPipeline: [],
+        enableBloomFilter: true,
+        bloomFpr: 0.005,
+        defaultIsolationLevel: IsolationLevel.Snapshot,
+        l1FileCountTrigger: 6,
+        tombstoneDensityTrigger: 0.3,
+        tombstoneDensityMinEntries: 512,
       });
     });
 
-    afterEach(() => {
-      try {
-        cpDb.close();
-      } catch {
-        /* ignore */
-      }
-      fs.rmSync(cpDbDir, { recursive: true, force: true });
+    test("an undefined field keeps the default", () => {
+      db.createColumnFamily("partial", { bloomFpr: undefined });
+      expect(db.getColumnFamily("partial").getStats().config.bloomFpr).toBe(
+        defaultColumnFamilyConfig().bloomFpr,
+      );
     });
 
-    test("create checkpoint of database", () => {
-      cpDb.createColumnFamily("test_cf");
-      const cf = cpDb.getColumnFamily("test_cf");
+    test("compressionAlgorithm sets a one-stage pipeline", () => {
+      const available = [
+        CompressionAlgorithm.SnappyCompression,
+        CompressionAlgorithm.Lz4Compression,
+        CompressionAlgorithm.ZstdCompression,
+        CompressionAlgorithm.Lz4FastCompression,
+      ].filter((a) => TidesDB.isCompressionAvailable(a));
+      if (available.length === 0) return;
 
-      // Insert data
-      const txn = cpDb.beginTransaction();
-      txn.put(cf, Buffer.from("cp_key1"), Buffer.from("cp_value1"), -1);
-      txn.put(cf, Buffer.from("cp_key2"), Buffer.from("cp_value2"), -1);
-      txn.commit();
-      txn.free();
+      const algo = available[0];
+      db.createColumnFamily("compressed", { compressionAlgorithm: algo });
+      const cfc = db.getColumnFamily("compressed");
+      expect(cfc.getStats().config.encodingPipeline).toEqual([algo]);
 
-      // Create checkpoint (directory must NOT exist; the C library creates it)
-      const checkpointDir = `tidesdb-checkpoint-${Date.now()}`;
-      fs.rmSync(checkpointDir, { recursive: true, force: true });
-      try {
-        cpDb.checkpoint(checkpointDir);
+      putCommit(db, cfc, [["k", "v".repeat(100)]]);
+      db.flushMemtable();
+      expect(readValue(db, cfc, "k")).toBe("v".repeat(100));
 
-        // Verify checkpoint directory exists with contents
-        expect(fs.existsSync(checkpointDir)).toBe(true);
-        expect(fs.readdirSync(checkpointDir).length).toBeGreaterThan(0);
-      } finally {
-        fs.rmSync(checkpointDir, { recursive: true, force: true });
-      }
+      cfc.updateRuntimeConfig({
+        compressionAlgorithm: CompressionAlgorithm.NoCompression,
+      });
+      expect(cfc.getStats().config.encodingPipeline).toEqual([]);
     });
 
-    test("checkpoint to existing non-empty directory throws", () => {
-      cpDb.createColumnFamily("test_cf");
-
-      // Create a non-empty directory
-      const checkpointDir = `tidesdb-checkpoint-nonempty-${Date.now()}`;
-      fs.mkdirSync(checkpointDir, { recursive: true });
-      fs.writeFileSync(path.join(checkpointDir, "dummy"), "data");
-
-      try {
-        expect(() => cpDb.checkpoint(checkpointDir)).toThrow();
-      } finally {
-        fs.rmSync(checkpointDir, { recursive: true, force: true });
+    test("an explicit pipeline round-trips", () => {
+      if (!TidesDB.isCompressionAvailable(CompressionAlgorithm.Lz4Compression)) {
+        return;
       }
+      db.createColumnFamily("piped", {
+        encodingPipeline: [CompressionAlgorithm.Lz4Compression],
+      });
+      expect(
+        db.getColumnFamily("piped").getStats().config.encodingPipeline,
+      ).toEqual([CompressionAlgorithm.Lz4Compression]);
     });
 
-    test("checkpoint can be opened as a database", () => {
-      cpDb.createColumnFamily("test_cf");
-      const cf = cpDb.getColumnFamily("test_cf");
+    test("a pipeline longer than eight stages is rejected", () => {
+      const nine = new Array(9).fill(CompressionAlgorithm.Lz4Compression);
+      expect(
+        errorCode(() => db.createColumnFamily("long", { encodingPipeline: nine })),
+      ).toBe(ErrorCode.ErrInvalidArgs);
+    });
 
-      // Insert data
-      const txn = cpDb.beginTransaction();
-      txn.put(cf, Buffer.from("cp_key"), Buffer.from("cp_value"), -1);
-      txn.commit();
-      txn.free();
+    test("an invalid config is rejected", () => {
+      expect(
+        errorCode(() => db.createColumnFamily("bad", { levelSizeRatio: 1 })),
+      ).toBe(ErrorCode.ErrInvalidArgs);
+      expect(
+        errorCode(() =>
+          db.createColumnFamily("bad2", { tombstoneDensityTrigger: 2 }),
+        ),
+      ).toBe(ErrorCode.ErrInvalidArgs);
+    });
 
-      // Create checkpoint (directory must NOT exist; the C library creates it)
-      const checkpointDir = `tidesdb-checkpoint-open-${Date.now()}`;
-      fs.rmSync(checkpointDir, { recursive: true, force: true });
+    test("updateRuntimeConfig changes only the given fields", () => {
+      db.createColumnFamily("rt", { l1FileCountTrigger: 4, bloomFpr: 0.01 });
+      const cf = db.getColumnFamily("rt");
+      cf.updateRuntimeConfig({ l1FileCountTrigger: 8 });
+
+      const config = cf.getStats().config;
+      expect(config.l1FileCountTrigger).toBe(8);
+      expect(config.bloomFpr).toBe(0.01);
+    });
+
+    test("updateRuntimeConfig persisted to disk survives a reopen", () => {
+      db.createColumnFamily("persisted");
+      db.getColumnFamily("persisted").updateRuntimeConfig(
+        { bloomFpr: 0.02, levelSizeRatio: 12 },
+        true,
+      );
+      reopen();
+      const config = db.getColumnFamily("persisted").getStats().config;
+      expect(config.bloomFpr).toBe(0.02);
+      expect(config.levelSizeRatio).toBe(12);
+    });
+
+    test("updateRuntimeConfig validates", () => {
+      db.createColumnFamily("val");
+      expect(
+        errorCode(() =>
+          db.getColumnFamily("val").updateRuntimeConfig({ minLevels: 0 }),
+        ),
+      ).toBe(ErrorCode.ErrInvalidArgs);
+    });
+  });
+
+  describe("Database Configuration", () => {
+    test("defaultConfig is sourced from the library", () => {
+      const cfg = defaultConfig();
+      expect(cfg.numFlushThreads).toBeGreaterThan(0);
+      expect(cfg.numCompactionThreads).toBeGreaterThan(0);
+      expect(cfg.blockCacheSize).toBeGreaterThan(0);
+      expect(cfg.maxOpenSSTables).toBeGreaterThan(0);
+      expect(cfg.memtableWriteBufferSize).toBeGreaterThan(0);
+      expect(cfg.memtableSyncMode).toBe(SyncMode.None);
+      expect(cfg.valueSeparationThreshold).toBeGreaterThan(0);
+      expect(cfg.vlogSegmentSize).toBeGreaterThan(0);
+      expect(cfg.txnTimeoutSeconds).toBe(0);
+      expect(typeof cfg.logToFile).toBe("boolean");
+      expect(Object.values(LogLevel)).toContain(cfg.logLevel);
+    });
+
+    test("open with every database option set", () => {
+      const dir = createTempDir();
       try {
-        cpDb.checkpoint(checkpointDir);
-
-        // Open the checkpoint as a separate database
-        const cpOpenDb = TidesDB.open({
-          dbPath: checkpointDir,
+        const custom = TidesDB.open({
+          dbPath: dir,
           numFlushThreads: 1,
           numCompactionThreads: 1,
+          logLevel: LogLevel.Error,
+          blockCacheSize: 8 * 1024 * 1024,
+          maxOpenSSTables: 128,
+          logToFile: true,
+          logTruncationAt: 1024 * 1024,
+          memtableWriteBufferSize: 4 * 1024 * 1024,
+          memtableSkipListMaxLevel: 10,
+          memtableSkipListProbability: 0.25,
+          memtableSyncMode: SyncMode.Interval,
+          memtableSyncIntervalUs: 50000,
+          valueSeparationThreshold: 512,
+          vlogSegmentSize: 64 * 1024 * 1024,
+          memtableL0QueueStallThreshold: 8,
+          memtableIdleFlushSeconds: 0,
+          txnTimeoutSeconds: 0,
         });
-
-        try {
-          const cpCf = cpOpenDb.getColumnFamily("test_cf");
-          const readTxn = cpOpenDb.beginTransaction();
-          const value = readTxn.get(cpCf, Buffer.from("cp_key"));
-          expect(value.toString()).toBe("cp_value");
-          readTxn.free();
-        } finally {
-          cpOpenDb.close();
-        }
+        custom.createColumnFamily("cf");
+        putCommit(custom, custom.getColumnFamily("cf"), [["k", "v"]]);
+        custom.syncWal();
+        expect(readValue(custom, custom.getColumnFamily("cf"), "k")).toBe("v");
+        custom.close();
+        expect(fs.existsSync(path.join(dir, "LOG"))).toBe(true);
       } finally {
-        fs.rmSync(checkpointDir, { recursive: true, force: true });
+        removeTempDir(dir);
+      }
+    });
+
+    test("sync mode full commits durably", () => {
+      const dir = createTempDir();
+      try {
+        const full = TidesDB.open({
+          dbPath: dir,
+          logLevel: LogLevel.Warn,
+          memtableSyncMode: SyncMode.Full,
+        });
+        full.createColumnFamily("cf");
+        putCommit(full, full.getColumnFamily("cf"), [["k", "v"]]);
+        full.close();
+      } finally {
+        removeTempDir(dir);
       }
     });
   });
 
-  describe("Purge Operations", () => {
-    test("purge database runs successfully", () => {
-      db.createColumnFamily("purge_db_cf");
-      const cf = db.getColumnFamily("purge_db_cf");
+  describe("Clone Column Family", () => {
+    let cf: ColumnFamily;
 
+    beforeEach(() => {
+      db.createColumnFamily("source_cf");
+      cf = db.getColumnFamily("source_cf");
+      putCommit(db, cf, [
+        ["key1", "value1"],
+        ["key2", "value2"],
+      ]);
+    });
+
+    test("clone column family copies data", () => {
+      db.cloneColumnFamily("source_cf", "cloned_cf");
+      const cloned = db.getColumnFamily("cloned_cf");
+      expect(readValue(db, cloned, "key1")).toBe("value1");
+      expect(readValue(db, cloned, "key2")).toBe("value2");
+    });
+
+    test("clone is independent from source", () => {
+      db.cloneColumnFamily("source_cf", "cloned_cf");
+      const cloned = db.getColumnFamily("cloned_cf");
+
+      putCommit(db, cf, [["key3", "source"]]);
+      putCommit(db, cloned, [["key4", "clone"]]);
+
+      expect(readValue(db, cloned, "key3")).toBeNull();
+      expect(readValue(db, cf, "key4")).toBeNull();
+    });
+
+    test("clone non-existent column family throws", () => {
+      expect(errorCode(() => db.cloneColumnFamily("missing", "x"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+    });
+
+    test("clone to existing name throws", () => {
+      db.createColumnFamily("existing_cf");
+      expect(
+        errorCode(() => db.cloneColumnFamily("source_cf", "existing_cf")),
+      ).toBe(ErrorCode.ErrExists);
+    });
+  });
+
+  describe("Rename Column Family", () => {
+    test("rename column family and access with new name", () => {
+      db.createColumnFamily("old_name");
+      const handle = db.getColumnFamily("old_name");
+      putCommit(db, handle, [["k", "v"]]);
+
+      db.renameColumnFamily("old_name", "new_name");
+      expect(errorCode(() => db.getColumnFamily("old_name"))).toBe(
+        ErrorCode.ErrNotFound,
+      );
+      expect(readValue(db, db.getColumnFamily("new_name"), "k")).toBe("v");
+
+      // the old handle still refers to the family
+      expect(handle.name).toBe("old_name");
+      expect(handle.getStats().name).toBe("new_name");
+      expect(readValue(db, handle, "k")).toBe("v");
+    });
+
+    test("rename onto an existing name throws", () => {
+      db.createColumnFamily("a");
+      db.createColumnFamily("b");
+      expect(errorCode(() => db.renameColumnFamily("a", "b"))).toBe(
+        ErrorCode.ErrExists,
+      );
+    });
+  });
+
+  describe("Maintenance", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    function writeKeys(count: number, prefix = "key"): void {
       const txn = db.beginTransaction();
-      for (let i = 0; i < 25; i++) {
-        txn.put(
-          cf,
-          Buffer.from(`purge_db_key_${i}`),
-          Buffer.from(`purge_db_value_${i}`),
-          -1,
-        );
+      for (let i = 0; i < count; i++) {
+        txn.put(cf, b(`${prefix}${String(i).padStart(5, "0")}`), b(`value${i}`));
       }
       txn.commit();
       txn.free();
+    }
 
-      expect(() => db.purge()).not.toThrow();
+    test("flushMemtable moves data into sstables", () => {
+      writeKeys(100);
+      expect(cf.getStats().unflushedKeyCount).toBeGreaterThan(0);
+      db.flushMemtable();
+      const stats = cf.getStats();
+      expect(stats.numLevels).toBeGreaterThan(0);
+      expect(stats.totalKeys).toBe(100);
+      expect(stats.unflushedKeyCount).toBe(0);
+      expect(readValue(db, cf, "key00042")).toBe("value42");
     });
 
-    test("purge column family runs successfully", () => {
-      db.createColumnFamily("purge_cf");
-      const cf = db.getColumnFamily("purge_cf");
+    test("isFlushing and isCompacting return booleans", () => {
+      expect(typeof db.isFlushing()).toBe("boolean");
+      expect(typeof cf.isCompacting()).toBe("boolean");
+    });
 
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 25; i++) {
-        txn.put(
-          cf,
-          Buffer.from(`purge_cf_key_${i}`),
-          Buffer.from(`purge_cf_value_${i}`),
-          -1,
-        );
+    test("compact merges sstables", () => {
+      for (let round = 0; round < 3; round++) {
+        writeKeys(50, `r${round}-`);
+        db.flushMemtable();
       }
-      txn.commit();
-      txn.free();
-
-      expect(() => cf.purgeColumnFamily()).not.toThrow();
+      cf.compact();
+      expect(readValue(db, cf, "r1-00010")).toBe("value10");
+      expect(cf.getStats().compactionCount).toBeGreaterThan(0);
     });
 
-    test("database remains usable after purge", () => {
-      db.createColumnFamily("usable_after_purge_cf");
-      const cf = db.getColumnFamily("usable_after_purge_cf");
+    test("compactRange over a narrow range succeeds", () => {
+      writeKeys(100);
+      db.flushMemtable();
+      writeKeys(100);
+      db.flushMemtable();
+      cf.compactRange(b("key00010"), b("key00020"));
+      expect(readValue(db, cf, "key00015")).toBe("value15");
+      expect(readValue(db, cf, "key00090")).toBe("value90");
+    });
 
-      const firstTxn = db.beginTransaction();
-      firstTxn.put(
-        cf,
-        Buffer.from("before_purge_key"),
-        Buffer.from("before_purge_value"),
-        -1,
+    test("compactRange with both endpoints null or empty is rejected", () => {
+      expect(errorCode(() => cf.compactRange(null, null))).toBe(
+        ErrorCode.ErrInvalidArgs,
       );
-      firstTxn.commit();
-      firstTxn.free();
+      expect(errorCode(() => cf.compactRange(b(""), b("")))).toBe(
+        ErrorCode.ErrInvalidArgs,
+      );
+    });
 
-      db.purge();
+    test("compactRange with one unbounded side", () => {
+      writeKeys(50);
+      db.flushMemtable();
+      cf.compactRange(null, b("key00025"));
+      cf.compactRange(b("key00025"), null);
+      expect(readValue(db, cf, "key00030")).toBe("value30");
+    });
 
-      const secondTxn = db.beginTransaction();
-      secondTxn.put(
-        cf,
-        Buffer.from("after_purge_key"),
-        Buffer.from("after_purge_value"),
-        -1,
-      );
-      secondTxn.commit();
-      secondTxn.free();
+    test("syncWal succeeds", () => {
+      writeKeys(10);
+      db.syncWal();
+      expect(readValue(db, cf, "key00005")).toBe("value5");
+    });
 
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(cf, Buffer.from("before_purge_key")).toString()).toBe(
-        "before_purge_value",
-      );
-      expect(readTxn.get(cf, Buffer.from("after_purge_key")).toString()).toBe(
-        "after_purge_value",
-      );
-      readTxn.free();
+    test("checkpoint flushes the memtable", () => {
+      writeKeys(20);
+      db.checkpoint();
+      expect(cf.getStats().unflushedKeyCount).toBe(0);
+      expect(readValue(db, cf, "key00005")).toBe("value5");
+    });
+
+    test("backup writes an openable copy", () => {
+      writeKeys(20);
+      const backupDir = path.join(createTempDir(), "backup");
+      try {
+        db.backup(backupDir);
+        const restored = TidesDB.open({
+          dbPath: backupDir,
+          logLevel: LogLevel.Warn,
+        });
+        expect(
+          readValue(restored, restored.getColumnFamily("test_cf"), "key00007"),
+        ).toBe("value7");
+        restored.close();
+      } finally {
+        removeTempDir(path.dirname(backupDir));
+      }
+    });
+
+    test("backup to a non-empty directory throws", () => {
+      const dir = createTempDir();
+      try {
+        fs.writeFileSync(path.join(dir, "file"), "x");
+        expect(errorCode(() => db.backup(dir))).toBe(ErrorCode.ErrIO);
+      } finally {
+        removeTempDir(dir);
+      }
     });
   });
 
   describe("Statistics", () => {
-    test("get column family stats", () => {
-      db.createColumnFamily("test_cf");
-      const cf = db.getColumnFamily("test_cf");
+    let cf: ColumnFamily;
 
-      // Insert some data
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
+    test("column family stats on a fresh family", () => {
+      const stats = cf.getStats();
+      expect(stats.name).toBe("test_cf");
+      expect(stats.numLevels).toBe(0);
+      expect(stats.levelSizes).toEqual([]);
+      expect(stats.totalKeys).toBe(0);
+      expect(stats.totalTombstones).toBe(0);
+      expect(stats.tombstoneRatio).toBe(0);
+      expect(stats.maxSstDensityLevel).toBe(0);
+    });
+
+    test("column family stats after a flush", () => {
       const txn = db.beginTransaction();
       for (let i = 0; i < 100; i++) {
-        const key = `key${i}`;
-        const value = `value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
+        txn.put(cf, b(`key${String(i).padStart(3, "0")}`), b(`value${i}`));
+      }
+      txn.commit();
+      txn.free();
+      db.flushMemtable();
+
+      const stats = cf.getStats();
+      expect(stats.numLevels).toBeGreaterThan(0);
+      expect(stats.levelSizes.length).toBe(stats.numLevels);
+      expect(stats.levelNumSSTables.length).toBe(stats.numLevels);
+      expect(stats.levelKeyCounts.length).toBe(stats.numLevels);
+      expect(stats.levelTombstoneCounts.length).toBe(stats.numLevels);
+      expect(stats.levelNumSSTables.reduce((a, n) => a + n, 0)).toBeGreaterThan(0);
+      expect(stats.levelKeyCounts.reduce((a, n) => a + n, 0)).toBe(100);
+      expect(stats.totalKeys).toBe(100);
+      expect(stats.totalDataSize).toBeGreaterThan(0);
+      expect(stats.avgKeySize).toBeGreaterThan(0);
+      expect(stats.avgValueSize).toBeGreaterThan(0);
+      expect(stats.readAmp).toBeGreaterThan(0);
+      expect(stats.btreeTotalNodes).toBeGreaterThan(0);
+      expect(stats.btreeMaxHeight).toBeGreaterThan(0);
+      expect(stats.flushBytesWritten).toBeGreaterThan(0);
+      expect(stats.userBytesWritten).toBeGreaterThan(0);
+      expect(stats.walBytesWritten).toBeGreaterThan(0);
+      expect(stats.filterResidentBytes).toBeGreaterThanOrEqual(0);
+    });
+
+    test("tombstone stats are populated after deletes", () => {
+      putCommit(db, cf, [
+        ["a", "1"],
+        ["b", "2"],
+      ]);
+      const txn = db.beginTransaction();
+      txn.delete(cf, b("a"));
+      txn.delete(cf, b("b"));
+      txn.commit();
+      txn.free();
+      db.flushMemtable();
+
+      const stats = cf.getStats();
+      expect(stats.totalTombstones).toBeGreaterThan(0);
+      expect(stats.tombstoneRatio).toBeGreaterThan(0);
+      expect(stats.tombstoneRatio).toBeLessThanOrEqual(1);
+      expect(stats.maxSstDensityLevel).toBeGreaterThan(0);
+      expect(stats.levelTombstoneCounts.reduce((a, n) => a + n, 0)).toBe(
+        stats.totalTombstones,
+      );
+    });
+
+    test("estimateCardinality counts distinct keys", () => {
+      expect(cf.estimateCardinality()).toBe(0);
+      const txn = db.beginTransaction();
+      for (let i = 0; i < 200; i++) txn.put(cf, b(`k${i}`), b("v"));
+      txn.commit();
+      txn.free();
+      db.flushMemtable();
+      const estimate = cf.estimateCardinality();
+      expect(estimate).toBeGreaterThan(100);
+      expect(estimate).toBeLessThan(400);
+    });
+
+    test("rangeStats describes a key range", () => {
+      const txn = db.beginTransaction();
+      for (let i = 0; i < 100; i++) {
+        txn.put(cf, b(`k${String(i).padStart(3, "0")}`), b("v"));
       }
       txn.commit();
       txn.free();
 
-      const stats = cf.getStats();
-      expect(stats.numLevels).toBeGreaterThanOrEqual(0);
-      expect(typeof stats.useBtree).toBe("boolean");
-      expect(typeof stats.readAmp).toBe("number");
-      expect(typeof stats.hitRate).toBe("number");
+      const inMemory = cf.rangeStats(b("k000"), b("k010"));
+      expect(inMemory.estimatedKeys).toBe(10);
+      expect(inMemory.keysExact).toBe(true);
+
+      db.flushMemtable();
+      const flushed = cf.rangeStats(b("k000"), b("k050"));
+      expect(flushed.sstablesOverlapping).toBeGreaterThan(0);
+      expect(flushed.estimatedKeys).toBeGreaterThan(0);
+      expect(typeof flushed.keysExact).toBe("boolean");
+
+      const empty = cf.rangeStats(b("x"), b("y"));
+      expect(empty.estimatedKeys).toBe(0);
     });
 
-    test("get cache stats", () => {
+    test("getDbStats reports database-level figures", () => {
+      db.createColumnFamily("second");
+      const before = db.getDbStats();
+      putCommit(db, cf, [["k", "v"]]);
+      const after = db.getDbStats();
+
+      expect(after.numColumnFamilies).toBe(2);
+      expect(typeof after.globalSeq).toBe("bigint");
+      expect(after.globalSeq).toBeGreaterThan(before.globalSeq);
+      expect(typeof after.minSnapshotSeq).toBe("bigint");
+      expect(after.txnCommits).toBe(before.txnCommits + 1);
+      expect(after.memtableBytes).toBeGreaterThan(0);
+      expect(typeof after.isFlushing).toBe("boolean");
+      expect(after.nextCfIndex).toBeGreaterThanOrEqual(2);
+      expect(after.walBytesWritten).toBeGreaterThan(0);
+      expect(after.userBytesWritten).toBeGreaterThan(0);
+      expect(after.vlogSegmentCount).toBeGreaterThanOrEqual(0);
+      expect(after.writeStallCeilingHits).toBe(0);
+    });
+
+    test("getDbStats counts active transactions", () => {
+      const txn = db.beginTransaction();
+      expect(db.getDbStats().activeTxnCount).toBeGreaterThanOrEqual(1);
+      expect(db.getDbStats().txnMemoryBytes).toBeGreaterThanOrEqual(0);
+      txn.free();
+    });
+
+    test("getDbStats flush and sstable counters move after a flush", () => {
+      putCommit(db, cf, [["k", "v"]]);
+      db.flushMemtable();
+      const stats = db.getDbStats();
+      expect(stats.flushCount).toBeGreaterThan(0);
+      expect(stats.flushBytesWritten).toBeGreaterThan(0);
+      expect(stats.totalSstableCount).toBeGreaterThan(0);
+      expect(stats.totalDataSizeBytes).toBeGreaterThan(0);
+      expect(stats.immutableMemtableCount).toBeGreaterThanOrEqual(0);
+      expect(stats.compactionPendingCount).toBeGreaterThanOrEqual(0);
+    });
+
+    test("separated values show up in the value log stats", () => {
+      const big = Buffer.alloc(8192, 0x41);
+      const txn = db.beginTransaction();
+      txn.put(cf, b("big"), big);
+      txn.commit();
+      txn.free();
+      db.flushMemtable();
+
+      const stats = db.getDbStats();
+      expect(stats.vlogFileSize).toBeGreaterThan(0);
+      expect(stats.vlogValueCount).toBeGreaterThan(0);
+      expect(stats.vlogBytesWritten).toBeGreaterThan(0);
+
+      const read = db.beginTransaction();
+      expect(read.get(cf, b("big")).equals(big)).toBe(true);
+      read.free();
+    });
+
+    test("getCacheStats", () => {
       const stats = db.getCacheStats();
       expect(typeof stats.enabled).toBe("boolean");
+      expect(stats.totalEntries).toBeGreaterThanOrEqual(0);
+      expect(stats.hitRate).toBeGreaterThanOrEqual(0);
+      expect(stats.hitRate).toBeLessThanOrEqual(1);
+      expect(stats.numPartitions).toBeGreaterThanOrEqual(0);
     });
 
-    test("B+tree stats populated when useBtree is true", () => {
-      db.createColumnFamily("btree_stats_cf", {
-        useBtree: true,
-      });
-
-      const cf = db.getColumnFamily("btree_stats_cf");
-
-      // Insert data and flush to create SSTables with B+tree format
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 50; i++) {
-        const key = `bstats_key${i.toString().padStart(4, "0")}`;
-        const value = `bstats_value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
+    test("getStallStats reports every reason", () => {
+      putCommit(db, cf, [["k", "v"]]);
+      const stats = db.getStallStats();
+      expect(stats.reasons.length).toBe(5);
+      expect(stats.walAppend).toBe(stats.reasons[StallReason.WalAppend]);
+      expect(stats.manifestCommit).toBe(stats.reasons[StallReason.ManifestCommit]);
+      for (const r of stats.reasons) {
+        expect(r.count).toBeGreaterThanOrEqual(0);
+        expect(r.maxUs).toBeLessThanOrEqual(r.totalUs);
       }
+      const names = [
+        StallReason.WalAppend,
+        StallReason.RotateLock,
+        StallReason.RotateWork,
+        StallReason.Admission,
+        StallReason.ManifestCommit,
+      ].map((r) => TidesDB.stallReasonName(r));
+      expect(new Set(names).size).toBe(5);
+      expect(TidesDB.stallReasonName(99 as StallReason)).toBe("unknown");
+    });
+
+    test("getIoStats reports every class", () => {
+      putCommit(db, cf, [["k", "v"]]);
+      db.flushMemtable();
+      const stats = db.getIoStats();
+      expect(stats.classes.length).toBe(3);
+      expect(stats.sstable).toBe(stats.classes[IoClass.Sstable]);
+      expect(stats.sstable.ops).toBeGreaterThan(0);
+      expect(stats.sstable.bytes).toBeGreaterThan(0);
+      expect(stats.wal.bytes).toBeGreaterThanOrEqual(0);
+      expect(stats.vlog.ops).toBeGreaterThanOrEqual(0);
+      const names = [IoClass.Sstable, IoClass.Wal, IoClass.Vlog].map((c) =>
+        TidesDB.ioClassName(c),
+      );
+      expect(new Set(names).size).toBe(3);
+      expect(TidesDB.ioClassName(99 as IoClass)).toBe("unknown");
+    });
+
+    test("encoding stats report the chains written", () => {
+      expect(db.getKlogEncodingStats()).toEqual([]);
+      const txn = db.beginTransaction();
+      for (let i = 0; i < 50; i++) txn.put(cf, b(`k${i}`), b("v".repeat(64)));
+      txn.put(cf, b("big"), Buffer.alloc(8192, 0x42));
       txn.commit();
       txn.free();
+      db.flushMemtable();
 
-      const stats = cf.getStats();
-      expect(stats.useBtree).toBe(true);
-      // B+tree stats should be defined when useBtree is true
-      // (values may be 0 if no SSTables flushed yet, but should be defined)
-      expect(stats.btreeTotalNodes).toBeDefined();
-      expect(stats.btreeMaxHeight).toBeDefined();
-      expect(stats.btreeAvgHeight).toBeDefined();
-    });
-  });
+      const klog = db.getKlogEncodingStats();
+      expect(klog.length).toBeGreaterThan(0);
+      expect(klog[0].ids).toEqual([]);
+      expect(klog[0].itemCount).toBeGreaterThan(0);
+      expect(klog[0].logicalBytes).toBeGreaterThan(0);
+      expect(klog[0].storedBytes).toBeGreaterThan(0);
 
-  describe("Custom Comparators", () => {
-    test("getComparator returns true for built-in comparators", () => {
-      expect(db.getComparator("memcmp")).toBe(true);
-      expect(db.getComparator("reverse")).toBe(true);
-      expect(db.getComparator("lexicographic")).toBe(true);
-      expect(db.getComparator("uint64")).toBe(true);
-      expect(db.getComparator("int64")).toBe(true);
-      expect(db.getComparator("case_insensitive")).toBe(true);
+      const vlog = db.getVlogEncodingStats();
+      expect(vlog.length).toBeGreaterThan(0);
+      expect(vlog[0].itemCount).toBeGreaterThan(0);
     });
 
-    test("getComparator returns false for non-existent comparator", () => {
-      expect(db.getComparator("nonexistent_comparator")).toBe(false);
-    });
-  });
-
-  describe("Stats Config", () => {
-    test("getStats returns config field", () => {
-      db.createColumnFamily("stats_cfg_cf", {
-        compressionAlgorithm: CompressionAlgorithm.Lz4Compression,
-        enableBloomFilter: true,
-        bloomFpr: 0.01,
-      });
-      const cf = db.getColumnFamily("stats_cfg_cf");
-
-      const stats = cf.getStats();
-      expect(stats.config).toBeDefined();
-      if (stats.config) {
-        expect(typeof stats.config.writeBufferSize).toBe("number");
-        expect(stats.config.enableBloomFilter).toBe(true);
-        expect(stats.config.compressionAlgorithm).toBe(
-          CompressionAlgorithm.Lz4Compression,
-        );
+    test("encoding stats name the pipeline that wrote the data", () => {
+      if (!TidesDB.isCompressionAvailable(CompressionAlgorithm.ZstdCompression)) {
+        return;
       }
-    });
-  });
-
-  describe("Range Cost Estimation", () => {
-    test("rangeCost returns a number", () => {
-      db.createColumnFamily("range_cf");
-      const cf = db.getColumnFamily("range_cf");
-
-      // Insert some data
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 100; i++) {
-        const key = `user:${i.toString().padStart(4, "0")}`;
-        const value = `value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      const cost = cf.rangeCost(
-        Buffer.from("user:0000"),
-        Buffer.from("user:0099"),
-      );
-      expect(typeof cost).toBe("number");
-      expect(cost).toBeGreaterThanOrEqual(0);
-    });
-
-    test("rangeCost wider range costs more or equal to narrow range", () => {
-      db.createColumnFamily("range_cost_cf");
-      const cf = db.getColumnFamily("range_cost_cf");
-
-      // Insert data
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 100; i++) {
-        const key = `key:${i.toString().padStart(4, "0")}`;
-        const value = `value${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      const narrowCost = cf.rangeCost(
-        Buffer.from("key:0000"),
-        Buffer.from("key:0010"),
-      );
-      const wideCost = cf.rangeCost(
-        Buffer.from("key:0000"),
-        Buffer.from("key:0099"),
-      );
-
-      expect(typeof narrowCost).toBe("number");
-      expect(typeof wideCost).toBe("number");
-      // Wide range should cost at least as much as narrow range
-      expect(wideCost).toBeGreaterThanOrEqual(narrowCost);
-    });
-
-    test("rangeCost key order does not matter", () => {
-      db.createColumnFamily("range_order_cf");
-      const cf = db.getColumnFamily("range_order_cf");
-
-      // Insert data
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 50; i++) {
-        const key = `item:${i.toString().padStart(4, "0")}`;
-        const value = `val${i}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      const costAB = cf.rangeCost(
-        Buffer.from("item:0000"),
-        Buffer.from("item:0049"),
-      );
-      const costBA = cf.rangeCost(
-        Buffer.from("item:0049"),
-        Buffer.from("item:0000"),
-      );
-
-      expect(costAB).toBe(costBA);
-    });
-
-    test("rangeCost on empty column family returns zero", () => {
-      db.createColumnFamily("empty_range_cf");
-      const cf = db.getColumnFamily("empty_range_cf");
-
-      const cost = cf.rangeCost(Buffer.from("a"), Buffer.from("z"));
-      expect(cost).toBe(0);
-    });
-  });
-
-  describe("Sync WAL", () => {
-    test("syncWal succeeds on column family", () => {
-      db.createColumnFamily("sync_wal_cf", {
-        syncMode: SyncMode.None,
+      db.createColumnFamily("zstd", {
+        compressionAlgorithm: CompressionAlgorithm.ZstdCompression,
       });
-      const cf = db.getColumnFamily("sync_wal_cf");
-
-      // Write some data
+      const zcf = db.getColumnFamily("zstd");
       const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("wal_key1"), Buffer.from("wal_value1"), -1);
-      txn.put(cf, Buffer.from("wal_key2"), Buffer.from("wal_value2"), -1);
+      for (let i = 0; i < 50; i++) txn.put(zcf, b(`k${i}`), b("v".repeat(64)));
       txn.commit();
       txn.free();
+      db.flushMemtable();
 
-      // Force WAL sync
-      expect(() => cf.syncWal()).not.toThrow();
-    });
-
-    test("syncWal on interval sync mode", () => {
-      db.createColumnFamily("sync_wal_interval_cf", {
-        syncMode: SyncMode.Interval,
-        syncIntervalUs: 1000000,
-      });
-      const cf = db.getColumnFamily("sync_wal_interval_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("iwal_key"), Buffer.from("iwal_value"), -1);
-      txn.commit();
-      txn.free();
-
-      expect(() => cf.syncWal()).not.toThrow();
-    });
-
-    test("data readable after syncWal", () => {
-      db.createColumnFamily("sync_wal_read_cf", {
-        syncMode: SyncMode.None,
-      });
-      const cf = db.getColumnFamily("sync_wal_read_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("sync_key"), Buffer.from("sync_value"), -1);
-      txn.commit();
-      txn.free();
-
-      cf.syncWal();
-
-      const readTxn = db.beginTransaction();
-      const value = readTxn.get(cf, Buffer.from("sync_key"));
-      expect(value.toString()).toBe("sync_value");
-      readTxn.free();
-    });
-  });
-
-  describe("Database-Level Statistics", () => {
-    test("getDbStats returns valid stats", () => {
-      const stats = db.getDbStats();
-
-      expect(typeof stats.numColumnFamilies).toBe("number");
-      expect(typeof stats.totalMemory).toBe("number");
-      expect(typeof stats.availableMemory).toBe("number");
-      expect(typeof stats.resolvedMemoryLimit).toBe("number");
-      expect(typeof stats.memoryPressureLevel).toBe("number");
-      expect(typeof stats.flushPendingCount).toBe("number");
-      expect(typeof stats.totalMemtableBytes).toBe("number");
-      expect(typeof stats.totalImmutableCount).toBe("number");
-      expect(typeof stats.totalSstableCount).toBe("number");
-      expect(typeof stats.totalDataSizeBytes).toBe("number");
-      expect(typeof stats.numOpenSstables).toBe("number");
-      expect(typeof stats.globalSeq).toBe("number");
-      expect(typeof stats.txnMemoryBytes).toBe("number");
-      expect(typeof stats.compactionQueueSize).toBe("number");
-      expect(typeof stats.flushQueueSize).toBe("number");
-    });
-
-    test("getDbStats reflects column family count", () => {
-      const statsBefore = db.getDbStats();
-
-      db.createColumnFamily("dbstats_cf1");
-      db.createColumnFamily("dbstats_cf2");
-
-      const statsAfter = db.getDbStats();
-      expect(statsAfter.numColumnFamilies).toBe(
-        statsBefore.numColumnFamilies + 2,
-      );
-    });
-
-    test("getDbStats totalMemory is positive", () => {
-      const stats = db.getDbStats();
-      expect(stats.totalMemory).toBeGreaterThan(0);
-    });
-
-    test("getDbStats resolvedMemoryLimit is positive", () => {
-      const stats = db.getDbStats();
-      expect(stats.resolvedMemoryLimit).toBeGreaterThan(0);
-    });
-
-    test("getDbStats memoryPressureLevel is within range", () => {
-      const stats = db.getDbStats();
-      expect(stats.memoryPressureLevel).toBeGreaterThanOrEqual(0);
-      expect(stats.memoryPressureLevel).toBeLessThanOrEqual(3);
+      const chains = db.getKlogEncodingStats().map((e) => e.ids);
+      expect(chains).toContainEqual([CompressionAlgorithm.ZstdCompression]);
     });
   });
 
   describe("Commit Hook (Change Data Capture)", () => {
+    let cf: ColumnFamily;
+
+    beforeEach(() => {
+      db.createColumnFamily("test_cf");
+      cf = db.getColumnFamily("test_cf");
+    });
+
     test("commit hook fires on put", () => {
-      db.createColumnFamily("hook_cf");
-      const cf = db.getColumnFamily("hook_cf");
-
-      const captured: { ops: CommitOp[]; seq: number }[] = [];
-
+      const captured: CommitOp[] = [];
+      let seq = 0n;
       cf.setCommitHook((ops, commitSeq) => {
-        captured.push({ ops: ops.slice(), seq: commitSeq });
+        captured.push(...ops);
+        seq = commitSeq;
         return 0;
       });
 
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("hk1"), Buffer.from("hv1"), -1);
-      txn.commit();
-      txn.free();
+      putCommit(db, cf, [["key1", "value1"]]);
 
-      expect(captured.length).toBeGreaterThanOrEqual(1);
-      const last = captured[captured.length - 1];
-      expect(last.ops.length).toBe(1);
-      expect(last.ops[0].key.toString()).toBe("hk1");
-      expect(last.ops[0].value!.toString()).toBe("hv1");
-      expect(last.ops[0].isDelete).toBe(false);
-      expect(last.seq).toBeGreaterThan(0);
+      expect(captured.length).toBe(1);
+      expect(captured[0].key.toString()).toBe("key1");
+      expect(captured[0].value!.toString()).toBe("value1");
+      expect(captured[0].rangeEnd).toBeNull();
+      expect(captured[0].isDelete).toBe(false);
+      expect(captured[0].ttl).toBe(-1);
+      expect(typeof seq).toBe("bigint");
+      expect(seq).toBeGreaterThan(0n);
 
       cf.clearCommitHook();
     });
 
     test("commit hook fires on delete", () => {
-      db.createColumnFamily("hook_del_cf");
-      const cf = db.getColumnFamily("hook_del_cf");
+      putCommit(db, cf, [["key1", "value1"]]);
 
-      // Insert a key first
-      const txn1 = db.beginTransaction();
-      txn1.put(cf, Buffer.from("dk1"), Buffer.from("dv1"), -1);
-      txn1.commit();
-      txn1.free();
-
-      const captured: CommitOp[][] = [];
-
+      const captured: CommitOp[] = [];
       cf.setCommitHook((ops) => {
-        captured.push(ops.slice());
+        captured.push(...ops);
         return 0;
       });
 
-      // Delete the key
-      const txn2 = db.beginTransaction();
-      txn2.delete(cf, Buffer.from("dk1"));
-      txn2.commit();
-      txn2.free();
+      const txn = db.beginTransaction();
+      txn.delete(cf, b("key1"));
+      txn.commit();
+      txn.free();
 
-      expect(captured.length).toBeGreaterThanOrEqual(1);
-      const last = captured[captured.length - 1];
-      expect(last.length).toBe(1);
-      expect(last[0].key.toString()).toBe("dk1");
-      expect(last[0].isDelete).toBe(true);
-      expect(last[0].value).toBeNull();
+      expect(captured.length).toBe(1);
+      expect(captured[0].key.toString()).toBe("key1");
+      expect(captured[0].value).toBeNull();
+      expect(captured[0].rangeEnd).toBeNull();
+      expect(captured[0].isDelete).toBe(true);
+
+      cf.clearCommitHook();
+    });
+
+    test("commit hook reports the absolute expiry of a ttl put", () => {
+      const captured: CommitOp[] = [];
+      cf.setCommitHook((ops) => {
+        captured.push(...ops);
+        return 0;
+      });
+      const now = Math.floor(Date.now() / 1000);
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"), 100);
+      txn.commit();
+      txn.free();
+
+      expect(captured[0].ttl).toBeGreaterThanOrEqual(now + 99);
+      expect(captured[0].ttl).toBeLessThanOrEqual(now + 102);
+      cf.clearCommitHook();
+    });
+
+    test("commit hook reports range and prefix deletes with their upper bound", () => {
+      const captured: CommitOp[] = [];
+      cf.setCommitHook((ops) => {
+        captured.push(...ops);
+        return 0;
+      });
+
+      const txn = db.beginTransaction();
+      txn.deleteRange(cf, b("b"), b("d"));
+      txn.deletePrefix(cf, b("user:"));
+      txn.deleteRange(cf, b("x"), null);
+      txn.commit();
+      txn.free();
+
+      expect(captured.length).toBe(3);
+      const range = captured.find((op) => op.key.toString() === "b")!;
+      expect(range.isDelete).toBe(true);
+      expect(range.value).toBeNull();
+      expect(range.rangeEnd!.toString()).toBe("d");
+      const prefix = captured.find((op) => op.key.toString() === "user:")!;
+      expect(prefix.rangeEnd!.toString()).toBe("user;");
+      const open = captured.find((op) => op.key.toString() === "x")!;
+      expect(open.isDelete).toBe(true);
+      expect(open.rangeEnd).toBeNull();
 
       cf.clearCommitHook();
     });
 
     test("commit hook receives multiple ops in one batch", () => {
-      db.createColumnFamily("hook_batch_cf");
-      const cf = db.getColumnFamily("hook_batch_cf");
-
-      const captured: CommitOp[][] = [];
-
+      const batches: CommitOp[][] = [];
       cf.setCommitHook((ops) => {
-        captured.push(ops.slice());
+        batches.push(ops);
         return 0;
       });
 
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("bk1"), Buffer.from("bv1"), -1);
-      txn.put(cf, Buffer.from("bk2"), Buffer.from("bv2"), -1);
-      txn.put(cf, Buffer.from("bk3"), Buffer.from("bv3"), -1);
-      txn.commit();
-      txn.free();
+      putCommit(db, cf, [
+        ["a", "1"],
+        ["b", "2"],
+        ["c", "3"],
+      ]);
 
-      expect(captured.length).toBeGreaterThanOrEqual(1);
-      const last = captured[captured.length - 1];
-      expect(last.length).toBe(3);
-
-      const keys = last.map((op) => op.key.toString()).sort();
-      expect(keys).toEqual(["bk1", "bk2", "bk3"]);
+      expect(batches.length).toBe(1);
+      expect(batches[0].map((op) => op.key.toString()).sort()).toEqual([
+        "a",
+        "b",
+        "c",
+      ]);
 
       cf.clearCommitHook();
     });
 
+    test("commit hook only sees its own column family", () => {
+      db.createColumnFamily("other");
+      const other = db.getColumnFamily("other");
+      const captured: CommitOp[] = [];
+      cf.setCommitHook((ops) => {
+        captured.push(...ops);
+        return 0;
+      });
+
+      const txn = db.beginTransaction();
+      txn.put(cf, b("mine"), b("1"));
+      txn.put(other, b("theirs"), b("2"));
+      txn.commit();
+      txn.free();
+
+      expect(captured.map((op) => op.key.toString())).toEqual(["mine"]);
+      cf.clearCommitHook();
+    });
+
     test("clearCommitHook stops notifications", () => {
-      db.createColumnFamily("hook_clear_cf");
-      const cf = db.getColumnFamily("hook_clear_cf");
-
       let callCount = 0;
-
       cf.setCommitHook(() => {
         callCount++;
         return 0;
       });
 
-      // First commit - hook should fire
-      const txn1 = db.beginTransaction();
-      txn1.put(cf, Buffer.from("ck1"), Buffer.from("cv1"), -1);
-      txn1.commit();
-      txn1.free();
+      putCommit(db, cf, [["key1", "value1"]]);
+      expect(callCount).toBe(1);
 
-      const countAfterFirst = callCount;
-      expect(countAfterFirst).toBeGreaterThanOrEqual(1);
-
-      // Clear hook
       cf.clearCommitHook();
+      putCommit(db, cf, [["key2", "value2"]]);
+      expect(callCount).toBe(1);
+    });
 
-      // Second commit - hook should NOT fire
-      const txn2 = db.beginTransaction();
-      txn2.put(cf, Buffer.from("ck2"), Buffer.from("cv2"), -1);
-      txn2.commit();
-      txn2.free();
+    test("setCommitHook replaces the previous hook", () => {
+      let first = 0;
+      let second = 0;
+      cf.setCommitHook(() => {
+        first++;
+        return 0;
+      });
+      cf.setCommitHook(() => {
+        second++;
+        return 0;
+      });
+      putCommit(db, cf, [["k", "v"]]);
+      expect(first).toBe(0);
+      expect(second).toBe(1);
+      cf.clearCommitHook();
+    });
 
-      expect(callCount).toBe(countAfterFirst);
+    test("a hook set through one handle is cleared through another", () => {
+      let calls = 0;
+      cf.setCommitHook(() => {
+        calls++;
+        return 0;
+      });
+      db.getColumnFamily("test_cf").clearCommitHook();
+      putCommit(db, cf, [["k", "v"]]);
+      expect(calls).toBe(0);
+    });
+
+    test("a throwing hook does not undo the commit", () => {
+      cf.setCommitHook(() => {
+        throw new Error("boom");
+      });
+      putCommit(db, cf, [["k", "v"]]);
+      expect(readValue(db, cf, "k")).toBe("v");
+      cf.clearCommitHook();
+    });
+
+    test("the hook fires on commitPrepared", () => {
+      const captured: CommitOp[] = [];
+      cf.setCommitHook((ops) => {
+        captured.push(...ops);
+        return 0;
+      });
+      const txn = db.beginTransaction();
+      txn.put(cf, b("k"), b("v"));
+      txn.prepare("xid-hook");
+      expect(captured.length).toBe(0);
+      txn.commitPrepared();
+      txn.free();
+      expect(captured.length).toBe(1);
+      cf.clearCommitHook();
     });
 
     test("commit sequence numbers are monotonically increasing", () => {
-      db.createColumnFamily("hook_seq_cf");
-      const cf = db.getColumnFamily("hook_seq_cf");
-
-      const seqs: number[] = [];
-
+      const seqs: bigint[] = [];
       cf.setCommitHook((_ops, commitSeq) => {
         seqs.push(commitSeq);
         return 0;
       });
 
       for (let i = 0; i < 5; i++) {
-        const txn = db.beginTransaction();
-        txn.put(cf, Buffer.from(`sk${i}`), Buffer.from(`sv${i}`), -1);
-        txn.commit();
-        txn.free();
+        putCommit(db, cf, [[`key${i}`, `value${i}`]]);
       }
 
       expect(seqs.length).toBe(5);
@@ -1166,725 +2141,87 @@ describe("TidesDB", () => {
 
       cf.clearCommitHook();
     });
-  });
 
-  describe("Delete Column Family by Handle", () => {
-    test("deleteColumnFamily removes the column family", () => {
-      db.createColumnFamily("del_cf");
-      const cf = db.getColumnFamily("del_cf");
-
-      // Insert some data
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("dk1"), Buffer.from("dv1"), -1);
-      txn.commit();
-      txn.free();
-
-      // Delete by handle
-      db.deleteColumnFamily(cf);
-
-      // Column family should no longer be accessible
-      expect(() => db.getColumnFamily("del_cf")).toThrow();
+    test("a hook left installed is released on close", () => {
+      cf.setCommitHook(() => 0);
+      expect(() => db.close()).not.toThrow();
     });
   });
 
-  describe("Iterator keyValue", () => {
-    test("keyValue returns both key and value", () => {
-      db.createColumnFamily("kv_iter_cf");
-      const cf = db.getColumnFamily("kv_iter_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("kv_key1"), Buffer.from("kv_val1"), -1);
-      txn.put(cf, Buffer.from("kv_key2"), Buffer.from("kv_val2"), -1);
-      txn.commit();
-      txn.free();
-
-      const readTxn = db.beginTransaction();
-      const iter = readTxn.newIterator(cf);
-      iter.seekToFirst();
-
-      const results: { key: string; value: string }[] = [];
-      while (iter.isValid()) {
-        const { key, value } = iter.keyValue();
-        results.push({ key: key.toString(), value: value.toString() });
-        iter.next();
-      }
-
-      iter.free();
-      readTxn.free();
-
-      expect(results.length).toBe(2);
-      expect(results[0].key).toBe("kv_key1");
-      expect(results[0].value).toBe("kv_val1");
-      expect(results[1].key).toBe("kv_key2");
-      expect(results[1].value).toBe("kv_val2");
-    });
-
-    test("keyValue matches separate key() and value() calls", () => {
-      db.createColumnFamily("kv_match_cf");
-      const cf = db.getColumnFamily("kv_match_cf");
-
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 5; i++) {
-        txn.put(
-          cf,
-          Buffer.from(`match_key${i}`),
-          Buffer.from(`match_val${i}`),
-          -1,
-        );
-      }
-      txn.commit();
-      txn.free();
-
-      const readTxn = db.beginTransaction();
-      const iter = readTxn.newIterator(cf);
-      iter.seekToFirst();
-
-      while (iter.isValid()) {
-        const separateKey = iter.key().toString();
-        const separateValue = iter.value().toString();
-        const { key, value } = iter.keyValue();
-        expect(key.toString()).toBe(separateKey);
-        expect(value.toString()).toBe(separateValue);
-        iter.next();
-      }
-
-      iter.free();
-      readTxn.free();
-    });
-  });
-
-  describe("Unified Memtable Config", () => {
-    test("open database with unified memtable", () => {
-      const unifiedDir = createTempDir();
-      try {
-        const unifiedDb = TidesDB.open({
-          dbPath: unifiedDir,
-          numFlushThreads: 2,
-          numCompactionThreads: 2,
-          unifiedMemtable: true,
-          unifiedMemtableWriteBufferSize: 64 * 1024 * 1024,
-        });
-
-        unifiedDb.createColumnFamily("unified_cf");
-        const cf = unifiedDb.getColumnFamily("unified_cf");
-
-        const txn = unifiedDb.beginTransaction();
-        txn.put(cf, Buffer.from("ukey1"), Buffer.from("uval1"), -1);
-        txn.commit();
-        txn.free();
-
-        const readTxn = unifiedDb.beginTransaction();
-        const value = readTxn.get(cf, Buffer.from("ukey1"));
-        expect(value.toString()).toBe("uval1");
-        readTxn.free();
-
-        unifiedDb.close();
-      } finally {
-        removeTempDir(unifiedDir);
-      }
-    });
-  });
-
-  describe("DbStats Unified Fields", () => {
-    test("getDbStats includes unified memtable fields", () => {
-      const stats = db.getDbStats();
-      expect(typeof stats.unifiedMemtableEnabled).toBe("boolean");
-      expect(typeof stats.unifiedMemtableBytes).toBe("number");
-      expect(typeof stats.unifiedImmutableCount).toBe("number");
-      expect(typeof stats.unifiedIsFlushing).toBe("boolean");
-      expect(typeof stats.unifiedNextCfIndex).toBe("number");
-      expect(typeof stats.unifiedWalGeneration).toBe("number");
-    });
-
-    test("getDbStats includes object store fields", () => {
-      const stats = db.getDbStats();
-      expect(typeof stats.objectStoreEnabled).toBe("boolean");
-      expect(typeof stats.objectStoreConnector).toBe("string");
-      expect(typeof stats.localCacheBytesUsed).toBe("number");
-      expect(typeof stats.localCacheBytesMax).toBe("number");
-      expect(typeof stats.localCacheNumFiles).toBe("number");
-      expect(typeof stats.lastUploadedGeneration).toBe("number");
-      expect(typeof stats.uploadQueueDepth).toBe("number");
-      expect(typeof stats.totalUploads).toBe("number");
-      expect(typeof stats.totalUploadFailures).toBe("number");
-      expect(typeof stats.replicaMode).toBe("boolean");
-    });
-
-    test("unified memtable enabled shows in stats", () => {
-      const unifiedDir = createTempDir();
-      try {
-        const unifiedDb = TidesDB.open({
-          dbPath: unifiedDir,
-          numFlushThreads: 1,
-          numCompactionThreads: 1,
-          unifiedMemtable: true,
-        });
-
-        const stats = unifiedDb.getDbStats();
-        expect(stats.unifiedMemtableEnabled).toBe(true);
-
-        unifiedDb.close();
-      } finally {
-        removeTempDir(unifiedDir);
-      }
-    });
-
-    test("getDbStats exposes single-writer fencing epochs", () => {
-      const stats = db.getDbStats();
-      // Single-writer fencing fields sit between replica_mode and the
-      // write-amplification counters in the C struct; their presence (and the
-      // sane values of the WA counters that follow) confirm struct alignment.
-      expect(typeof stats.primaryEpoch).toBe("number");
-      expect(typeof stats.seenEpoch).toBe("number");
-      expect(stats.primaryEpoch).toBeGreaterThanOrEqual(0);
-      expect(stats.seenEpoch).toBeGreaterThanOrEqual(0);
-      // A plain local (non-replica) database is not fenced.
-      expect(stats.replicaMode).toBe(false);
-    });
-  });
-
-  describe("ErrReadonly Error Code", () => {
-    test("ErrReadonly is defined", () => {
-      const { ErrorCode } = require("./types");
+  describe("Error Codes", () => {
+    test("error codes match db.h", () => {
+      expect(ErrorCode.Success).toBe(0);
+      expect(ErrorCode.ErrMemory).toBe(-1);
+      expect(ErrorCode.ErrInvalidArgs).toBe(-2);
+      expect(ErrorCode.ErrNotFound).toBe(-3);
+      expect(ErrorCode.ErrIO).toBe(-4);
+      expect(ErrorCode.ErrCorruption).toBe(-5);
+      expect(ErrorCode.ErrExists).toBe(-6);
+      expect(ErrorCode.ErrConflict).toBe(-7);
+      expect(ErrorCode.ErrTooLarge).toBe(-8);
+      expect(ErrorCode.ErrMemoryLimit).toBe(-9);
+      expect(ErrorCode.ErrInvalidDB).toBe(-10);
+      expect(ErrorCode.ErrUnknown).toBe(-11);
+      expect(ErrorCode.ErrLocked).toBe(-12);
       expect(ErrorCode.ErrReadonly).toBe(-13);
-    });
-  });
-
-  describe("Tombstone CF Config", () => {
-    test("tombstone density fields round-trip through getStats config", () => {
-      db.createColumnFamily("tomb_cfg_cf", {
-        tombstoneDensityTrigger: 0.5,
-        tombstoneDensityMinEntries: 256,
-      });
-      const cf = db.getColumnFamily("tomb_cfg_cf");
-
-      const stats = cf.getStats();
-      expect(stats.config).toBeDefined();
-      expect(stats.config!.tombstoneDensityTrigger).toBeCloseTo(0.5, 6);
-      expect(stats.config!.tombstoneDensityMinEntries).toBe(256);
+      expect(ErrorCode.ErrTxnExpired).toBe(-14);
+      expect(ErrorCode.ErrNoSpace).toBe(-15);
+      expect(ErrorCode.ErrTxnAborted).toBe(-16);
+      expect(ErrorCode.ErrTooOld).toBe(-17);
+      expect(ErrorCode.ErrRootExecution).toBe(-18);
     });
 
-    test("default tombstone min entries is sensible", () => {
-      db.createColumnFamily("tomb_default_cf");
-      const cf = db.getColumnFamily("tomb_default_cf");
-
-      const stats = cf.getStats();
-      expect(stats.config).toBeDefined();
-      // 0.0 means disabled by default
-      expect(stats.config!.tombstoneDensityTrigger).toBe(0);
-      // Library default is 1024 entries
-      expect(stats.config!.tombstoneDensityMinEntries).toBeGreaterThan(0);
-    });
-  });
-
-  describe("Tombstone Stats", () => {
-    test("tombstone stats fields populated after deletes", async () => {
-      db.createColumnFamily("tomb_stats_cf");
-      const cf = db.getColumnFamily("tomb_stats_cf");
-
-      const N = 50;
-
-      // Insert N keys, flush
-      const insertTxn = db.beginTransaction();
-      for (let i = 0; i < N; i++) {
-        const key = `tomb_key_${i.toString().padStart(4, "0")}`;
-        insertTxn.put(cf, Buffer.from(key), Buffer.from(`val_${i}`), -1);
-      }
-      insertTxn.commit();
-      insertTxn.free();
-      cf.flushMemtable();
-
-      // Delete N/2, flush
-      const deleteTxn = db.beginTransaction();
-      for (let i = 0; i < N / 2; i++) {
-        const key = `tomb_key_${i.toString().padStart(4, "0")}`;
-        deleteTxn.delete(cf, Buffer.from(key));
-      }
-      deleteTxn.commit();
-      deleteTxn.free();
-      cf.flushMemtable();
-
-      // Wait briefly for the flush to land
-      const start = Date.now();
-      while (cf.isFlushing() && Date.now() - start < 5000) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-
-      const stats = cf.getStats();
-      expect(stats.totalTombstones).toBeGreaterThan(0);
-      expect(stats.tombstoneRatio).toBeGreaterThanOrEqual(0);
-      expect(stats.tombstoneRatio).toBeLessThanOrEqual(1);
-      expect(stats.maxSstDensity).toBeGreaterThanOrEqual(0);
-      expect(stats.maxSstDensity).toBeLessThanOrEqual(1);
-      expect(stats.levelTombstoneCounts.length).toBe(stats.numLevels);
-      // 1-based level index, 0 if no SSTables
-      expect(stats.maxSstDensityLevel).toBeGreaterThanOrEqual(0);
-    });
-
-    test("tombstone stats are zero on a fresh column family", () => {
-      db.createColumnFamily("tomb_fresh_cf");
-      const cf = db.getColumnFamily("tomb_fresh_cf");
-
-      const stats = cf.getStats();
-      expect(stats.totalTombstones).toBe(0);
-      expect(stats.tombstoneRatio).toBe(0);
-      expect(stats.maxSstDensity).toBe(0);
-      expect(stats.maxSstDensityLevel).toBe(0);
-      expect(Array.isArray(stats.levelTombstoneCounts)).toBe(true);
-    });
-  });
-
-  describe("Compact Range", () => {
-    test("compactRange over a narrow range succeeds", () => {
-      db.createColumnFamily("compact_range_cf");
-      const cf = db.getColumnFamily("compact_range_cf");
-
-      // Multi-batch insert + flush to create several SSTables
-      for (let batch = 0; batch < 3; batch++) {
-        const txn = db.beginTransaction();
-        for (let i = 0; i < 50; i++) {
-          const key = `cr_key_${batch}_${i.toString().padStart(4, "0")}`;
-          const value = `cr_val_${batch}_${i}`;
-          txn.put(cf, Buffer.from(key), Buffer.from(value), -1);
-        }
-        txn.commit();
-        txn.free();
-        cf.flushMemtable();
-      }
-
-      expect(() =>
-        cf.compactRange(Buffer.from("cr_key_1_0010"), Buffer.from("cr_key_1_0040")),
-      ).not.toThrow();
-    });
-
-    test("compactRange with both endpoints null/empty is rejected", () => {
-      db.createColumnFamily("compact_range_invalid_cf");
-      const cf = db.getColumnFamily("compact_range_invalid_cf");
-
-      try {
-        cf.compactRange(null, null);
-        fail("expected compactRange to throw on null/null endpoints");
-      } catch (err) {
-        expect(err).toBeInstanceOf(TidesDBError);
-        expect((err as TidesDBError).code).toBe(ErrorCode.ErrInvalidArgs);
-      }
-
-      try {
-        cf.compactRange(Buffer.alloc(0), Buffer.alloc(0));
-        fail("expected compactRange to throw on empty/empty endpoints");
-      } catch (err) {
-        expect(err).toBeInstanceOf(TidesDBError);
-        expect((err as TidesDBError).code).toBe(ErrorCode.ErrInvalidArgs);
-      }
-    });
-
-    test("keys outside the compacted range remain readable", () => {
-      db.createColumnFamily("compact_range_read_cf");
-      const cf = db.getColumnFamily("compact_range_read_cf");
-
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 100; i++) {
-        const key = `crr_key_${i.toString().padStart(4, "0")}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(`crr_val_${i}`), -1);
-      }
-      txn.commit();
-      txn.free();
-      cf.flushMemtable();
-
-      cf.compactRange(
-        Buffer.from("crr_key_0010"),
-        Buffer.from("crr_key_0020"),
+    test("every code has a distinct library message", () => {
+      const codes = Object.values(ErrorCode).filter(
+        (v): v is number => typeof v === "number",
       );
-
-      const readTxn = db.beginTransaction();
-      const outside = readTxn.get(cf, Buffer.from("crr_key_0080"));
-      expect(outside.toString()).toBe("crr_val_80");
-      readTxn.free();
+      const messages = codes.map((c) => TidesDB.strerror(c));
+      for (const m of messages) expect(m.length).toBeGreaterThan(0);
+      expect(new Set(messages).size).toBe(codes.length);
+      expect(TidesDB.strerror(-999).length).toBeGreaterThan(0);
     });
 
-    test("compactRange with unbounded start", () => {
-      db.createColumnFamily("compact_range_unbounded_cf");
-      const cf = db.getColumnFamily("compact_range_unbounded_cf");
-
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 30; i++) {
-        const key = `cru_key_${i.toString().padStart(4, "0")}`;
-        txn.put(cf, Buffer.from(key), Buffer.from(`cru_val_${i}`), -1);
-      }
-      txn.commit();
-      txn.free();
-      cf.flushMemtable();
-
-      expect(() =>
-        cf.compactRange(null, Buffer.from("cru_key_0015")),
-      ).not.toThrow();
-    });
-  });
-
-  describe("MaxConcurrentFlushes", () => {
-    test("open with maxConcurrentFlushes=1 and flush succeeds", () => {
-      const flushDir = createTempDir();
-      try {
-        const flushDb = TidesDB.open({
-          dbPath: flushDir,
-          maxConcurrentFlushes: 1,
-        });
-
-        flushDb.createColumnFamily("mcf_cf");
-        const cf = flushDb.getColumnFamily("mcf_cf");
-
-        const txn = flushDb.beginTransaction();
-        txn.put(cf, Buffer.from("mcf_key"), Buffer.from("mcf_value"), -1);
-        txn.commit();
-        txn.free();
-
-        expect(() => cf.flushMemtable()).not.toThrow();
-
-        flushDb.close();
-      } finally {
-        removeTempDir(flushDir);
-      }
+    test("TidesDBError carries the code, context and library message", () => {
+      const err = new TidesDBError(ErrorCode.ErrNotFound, "lookup");
+      expect(err.code).toBe(ErrorCode.ErrNotFound);
+      expect(err.context).toBe("lookup");
+      expect(err.message).toBe(
+        `lookup: ${TidesDB.strerror(ErrorCode.ErrNotFound)}`,
+      );
+      expect(err.name).toBe("TidesDBError");
+      expect(err).toBeInstanceOf(Error);
     });
 
-    test("defaultConfig().maxConcurrentFlushes is sourced from C library", () => {
-      const cfg = defaultConfig();
-      expect(typeof cfg.maxConcurrentFlushes).toBe("number");
-      // The library default is 0, which means "pin to the resolved
-      // num_flush_threads" at open time rather than a fixed cap.
-      expect(cfg.maxConcurrentFlushes).toBeGreaterThanOrEqual(0);
-    });
-  });
-
-  describe("Rename Column Family", () => {
-    test("rename column family and access with new name", () => {
-      db.createColumnFamily("rename_src_cf");
-      const cf = db.getColumnFamily("rename_src_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("rk1"), Buffer.from("rv1"), -1);
-      txn.commit();
-      txn.free();
-
-      db.renameColumnFamily("rename_src_cf", "rename_dst_cf");
-
-      // Old name should be gone
-      expect(() => db.getColumnFamily("rename_src_cf")).toThrow();
-
-      // New name should have the data
-      const renamedCf = db.getColumnFamily("rename_dst_cf");
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(renamedCf, Buffer.from("rk1")).toString()).toBe("rv1");
-      readTxn.free();
+    test("only ErrLocked is retryable", () => {
+      expect(new TidesDBError(ErrorCode.ErrLocked).isRetryable).toBe(true);
+      expect(new TidesDBError(ErrorCode.ErrConflict).isRetryable).toBe(false);
+      expect(new TidesDBError(ErrorCode.ErrNotFound).isRetryable).toBe(false);
     });
   });
 
   describe("Library Utilities", () => {
     test("raiseOpenFileLimit reports a positive ceiling", () => {
-      // desired <= 0 just reports the current ceiling without raising it
-      const current = TidesDB.raiseOpenFileLimit(0);
-      expect(typeof current).toBe("number");
-      expect(current).toBeGreaterThan(0);
+      expect(TidesDB.raiseOpenFileLimit(0)).toBeGreaterThan(0);
     });
 
     test("raiseOpenFileLimit toward a target returns an effective ceiling", () => {
       const current = TidesDB.raiseOpenFileLimit(0);
-      const after = TidesDB.raiseOpenFileLimit(current);
-      // A failed/partial raise is non-fatal; the ceiling never drops below current.
-      expect(after).toBeGreaterThanOrEqual(current);
+      expect(TidesDB.raiseOpenFileLimit(current)).toBeGreaterThanOrEqual(
+        current,
+      );
     });
 
     test("isCompressionAvailable returns booleans for every algorithm", () => {
+      expect(
+        TidesDB.isCompressionAvailable(CompressionAlgorithm.NoCompression),
+      ).toBe(true);
       for (const algo of [
-        CompressionAlgorithm.NoCompression,
         CompressionAlgorithm.SnappyCompression,
         CompressionAlgorithm.Lz4Compression,
         CompressionAlgorithm.ZstdCompression,
         CompressionAlgorithm.Lz4FastCompression,
       ]) {
         expect(typeof TidesDB.isCompressionAvailable(algo)).toBe("boolean");
-      }
-      // "No compression" is always available.
-      expect(
-        TidesDB.isCompressionAvailable(CompressionAlgorithm.NoCompression),
-      ).toBe(true);
-    });
-
-    test("init is a no-op once the library is already initialized", () => {
-      // beforeEach already opened a db, so the library is initialized.
-      expect(TidesDB.init()).toBe(false);
-    });
-  });
-
-  describe("Cancel Background Work", () => {
-    test("cancelBackgroundWork succeeds and reads still work", () => {
-      db.createColumnFamily("cbw_cf");
-      const cf = db.getColumnFamily("cbw_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("cbw_key"), Buffer.from("cbw_value"), -1);
-      txn.commit();
-      txn.free();
-
-      expect(() => db.cancelBackgroundWork()).not.toThrow();
-
-      const readTxn = db.beginTransaction();
-      expect(readTxn.get(cf, Buffer.from("cbw_key")).toString()).toBe(
-        "cbw_value",
-      );
-      readTxn.free();
-    });
-
-    test("cancelBackgroundWork throws after close", () => {
-      const dir = createTempDir();
-      try {
-        const tmpDb = TidesDB.open({ dbPath: dir });
-        tmpDb.close();
-        expect(() => tmpDb.cancelBackgroundWork()).toThrow();
-      } finally {
-        removeTempDir(dir);
-      }
-    });
-  });
-
-  describe("finishCompactionsOnClose config", () => {
-    test("defaultConfig exposes finishCompactionsOnClose as a boolean", () => {
-      const cfg = defaultConfig();
-      expect(typeof cfg.finishCompactionsOnClose).toBe("boolean");
-    });
-
-    test("open honors finishCompactionsOnClose without error", () => {
-      const dir = createTempDir();
-      try {
-        const fcDb = TidesDB.open({
-          dbPath: dir,
-          finishCompactionsOnClose: true,
-        });
-        fcDb.createColumnFamily("fc_cf");
-        const cf = fcDb.getColumnFamily("fc_cf");
-        const txn = fcDb.beginTransaction();
-        txn.put(cf, Buffer.from("fck"), Buffer.from("fcv"), -1);
-        txn.commit();
-        txn.free();
-        expect(() => fcDb.close()).not.toThrow();
-      } finally {
-        removeTempDir(dir);
-      }
-    });
-  });
-
-  describe("Write-Amplification Stats", () => {
-    test("column family stats expose write-amplification counters", () => {
-      db.createColumnFamily("wa_cf");
-      const cf = db.getColumnFamily("wa_cf");
-
-      const txn = db.beginTransaction();
-      for (let i = 0; i < 50; i++) {
-        txn.put(cf, Buffer.from(`wa_key_${i}`), Buffer.from(`wa_value_${i}`), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      cf.flushMemtable();
-
-      const stats = cf.getStats();
-      for (const field of [
-        "walBytesWritten",
-        "flushBytesWritten",
-        "compactionBytesWritten",
-        "compactionBytesRead",
-        "userBytesWritten",
-        "flushCount",
-        "compactionCount",
-      ] as const) {
-        expect(typeof stats[field]).toBe("number");
-        expect(stats[field]).toBeGreaterThanOrEqual(0);
-      }
-
-      // We wrote real user bytes, so the denominator must be non-zero.
-      expect(stats.userBytesWritten).toBeGreaterThan(0);
-    });
-
-    test("db stats expose aggregate write-amplification counters", () => {
-      db.createColumnFamily("wa_db_cf");
-      const cf = db.getColumnFamily("wa_db_cf");
-
-      const txn = db.beginTransaction();
-      txn.put(cf, Buffer.from("wadbk"), Buffer.from("wadbv"), -1);
-      txn.commit();
-      txn.free();
-
-      const dbStats = db.getDbStats();
-      for (const field of [
-        "uwalBytesWritten",
-        "walBytesWritten",
-        "flushBytesWritten",
-        "compactionBytesWritten",
-        "compactionBytesRead",
-        "userBytesWritten",
-        "flushCount",
-        "compactionCount",
-      ] as const) {
-        expect(typeof dbStats[field]).toBe("number");
-        expect(dbStats[field]).toBeGreaterThanOrEqual(0);
-      }
-
-      expect(dbStats.userBytesWritten).toBeGreaterThan(0);
-    });
-  });
-
-  describe("ErrBusy Error Code", () => {
-    test("ErrBusy is defined with the correct numeric value", () => {
-      expect(ErrorCode.ErrBusy).toBe(-14);
-    });
-
-    test("ErrBusy maps to a human-readable message", () => {
-      const err = new TidesDBError(ErrorCode.ErrBusy, "op");
-      expect(err.message).toContain("busy");
-      expect(err.code).toBe(ErrorCode.ErrBusy);
-    });
-  });
-
-  describe("ErrPrecondition Error Code", () => {
-    test("ErrPrecondition is defined with the correct numeric value", () => {
-      expect(ErrorCode.ErrPrecondition).toBe(-15);
-    });
-
-    test("ErrPrecondition maps to a human-readable message", () => {
-      const err = new TidesDBError(ErrorCode.ErrPrecondition, "op");
-      expect(err.message).toContain("precondition");
-      expect(err.code).toBe(ErrorCode.ErrPrecondition);
-    });
-  });
-
-  describe("Built-in Comparators", () => {
-    test("built-in comparator names are usable without manual registration", () => {
-      // These are auto-registered by the engine on open.
-      const names = [
-        BuiltinComparator.Memcmp,
-        BuiltinComparator.Lexicographic,
-        BuiltinComparator.Uint64,
-        BuiltinComparator.Int64,
-        BuiltinComparator.Reverse,
-        BuiltinComparator.CaseInsensitive,
-      ];
-
-      names.forEach((name, i) => {
-        const cfName = `cmp_cf_${i}`;
-        expect(() =>
-          db.createColumnFamily(cfName, { comparatorName: name }),
-        ).not.toThrow();
-        expect(db.getColumnFamily(cfName).name).toBe(cfName);
-      });
-    });
-
-    test("uint64 comparator orders 8-byte keys numerically", () => {
-      db.createColumnFamily("u64_cf", {
-        comparatorName: BuiltinComparator.Uint64,
-      });
-      const cf = db.getColumnFamily("u64_cf");
-
-      const mk = (n: bigint): Buffer => {
-        const b = Buffer.alloc(8);
-        b.writeBigUInt64LE(n);
-        return b;
-      };
-
-      const txn = db.beginTransaction();
-      // Insert out of order; numeric order should be 2, 10, 256.
-      for (const n of [256n, 2n, 10n]) {
-        txn.put(cf, mk(n), Buffer.from(`v${n}`), -1);
-      }
-      txn.commit();
-      txn.free();
-
-      const readTxn = db.beginTransaction();
-      const iter = readTxn.newIterator(cf);
-      const order: bigint[] = [];
-      iter.seekToFirst();
-      while (iter.isValid()) {
-        order.push(iter.key().readBigUInt64LE());
-        iter.next();
-      }
-      iter.free();
-      readTxn.free();
-
-      expect(order).toEqual([2n, 10n, 256n]);
-    });
-  });
-
-  describe("Column Family INI Config", () => {
-    test("save then load round-trips a column family config", () => {
-      const iniDir = createTempDir();
-      try {
-        const iniFile = path.join(iniDir, "cf.ini");
-        const section = "my_cf";
-
-        TidesDB.saveColumnFamilyConfigToIni(iniFile, section, {
-          writeBufferSize: 32 * 1024 * 1024,
-          compressionAlgorithm: CompressionAlgorithm.ZstdCompression,
-          enableBloomFilter: true,
-          bloomFpr: 0.02,
-          syncMode: SyncMode.Interval,
-          syncIntervalUs: 64000,
-          useBtree: true,
-        });
-
-        expect(fs.existsSync(iniFile)).toBe(true);
-
-        const loaded = TidesDB.loadColumnFamilyConfigFromIni(iniFile, section);
-        expect(loaded.writeBufferSize).toBe(32 * 1024 * 1024);
-        expect(loaded.compressionAlgorithm).toBe(
-          CompressionAlgorithm.ZstdCompression,
-        );
-        expect(loaded.enableBloomFilter).toBe(true);
-        expect(loaded.bloomFpr).toBeCloseTo(0.02, 6);
-        expect(loaded.syncMode).toBe(SyncMode.Interval);
-        expect(loaded.syncIntervalUs).toBe(64000);
-        expect(loaded.useBtree).toBe(true);
-      } finally {
-        removeTempDir(iniDir);
-      }
-    });
-
-    test("loaded INI config is usable to create a column family", () => {
-      const iniDir = createTempDir();
-      try {
-        const iniFile = path.join(iniDir, "cf.ini");
-        const section = "ini_created_cf";
-
-        const defaults = defaultColumnFamilyConfig();
-        TidesDB.saveColumnFamilyConfigToIni(iniFile, section, {
-          ...defaults,
-          enableBloomFilter: true,
-          compressionAlgorithm: CompressionAlgorithm.Lz4Compression,
-        });
-
-        const loaded = TidesDB.loadColumnFamilyConfigFromIni(iniFile, section);
-
-        expect(() =>
-          db.createColumnFamily("ini_created_cf", loaded),
-        ).not.toThrow();
-
-        const cf = db.getColumnFamily("ini_created_cf");
-        const stats = cf.getStats();
-        expect(stats.config).toBeDefined();
-        expect(stats.config!.compressionAlgorithm).toBe(
-          CompressionAlgorithm.Lz4Compression,
-        );
-      } finally {
-        removeTempDir(iniDir);
-      }
-    });
-
-    test("loading a missing INI file throws", () => {
-      const iniDir = createTempDir();
-      try {
-        const missing = path.join(iniDir, "does_not_exist.ini");
-        expect(() =>
-          TidesDB.loadColumnFamilyConfigFromIni(missing, "nope"),
-        ).toThrow(TidesDBError);
-      } finally {
-        removeTempDir(iniDir);
       }
     });
   });

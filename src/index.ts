@@ -22,32 +22,28 @@
  *
  * TidesDB is a fast and efficient key-value storage engine library written in C.
  * The underlying data structure is based on a log-structured merge-tree (LSM-tree).
- * This TypeScript binding provides a safe, idiomatic interface to TidesDB with full
+ * This TypeScript binding provides a safe, idiomatic interface to TidesDB 10 with full
  * support for all features.
  *
  * ## Features
  *
  * - MVCC with five isolation levels from READ UNCOMMITTED to SERIALIZABLE
- * - Column families (isolated key-value stores with independent configuration)
- * - Bidirectional iterators with forward/backward traversal and seek support
+ * - Snapshots, point-in-time reads and two-phase commit
+ * - Column families (isolated key spaces sharing one memtable and write-ahead log)
+ * - Bidirectional and range-bounded iterators
  * - TTL (time to live) support with automatic key expiration
- * - LZ4, LZ4 Fast, ZSTD, Snappy, or no compression
- * - Bloom filters with configurable false positive rates
- * - Global block CLOCK cache for hot blocks
+ * - Range and prefix deletes
+ * - Per column family encoding pipelines (LZ4, LZ4 Fast, ZSTD, Snappy)
+ * - Bloom filters, a block cache, and detailed statistics
  * - Savepoints for partial transaction rollback
- * - Six built-in comparators plus custom registration
  *
  * ## Example
  *
  * ```typescript
- * import { TidesDB, IsolationLevel } from 'tidesdb';
+ * import { TidesDB } from 'tidesdb';
  *
  * // Open database
- * const db = TidesDB.open({
- *   dbPath: './mydb',
- *   numFlushThreads: 2,
- *   numCompactionThreads: 2,
- * });
+ * const db = TidesDB.open({ dbPath: './mydb' });
  *
  * // Create a column family
  * db.createColumnFamily('my_cf');
@@ -57,8 +53,8 @@
  *
  * // Write data in a transaction
  * const txn = db.beginTransaction();
- * txn.put(cf, Buffer.from('key1'), Buffer.from('value1'), -1);
- * txn.put(cf, Buffer.from('key2'), Buffer.from('value2'), -1);
+ * txn.put(cf, Buffer.from('key1'), Buffer.from('value1'));
+ * txn.put(cf, Buffer.from('key2'), Buffer.from('value2'), 60); // expires in 60 s
  * txn.commit();
  * txn.free();
  *
@@ -71,8 +67,7 @@
  * const iter = readTxn.newIterator(cf);
  * iter.seekToFirst();
  * while (iter.isValid()) {
- *   const key = iter.key();
- *   const val = iter.value();
+ *   const { key, value: val } = iter.keyValue();
  *   console.log(`Key: ${key.toString()}, Value: ${val.toString()}`);
  *   iter.next();
  * }
@@ -85,26 +80,41 @@
  */
 
 // Re-export all public types and classes
-export { TidesDB, defaultConfig, defaultColumnFamilyConfig, defaultObjectStoreConfig } from './tidesdb';
+export { TidesDB, PreparedTransaction } from './tidesdb';
+export { defaultConfig, defaultColumnFamilyConfig } from './config';
 export { ColumnFamily } from './column-family';
 export { Transaction } from './transaction';
 export { Iterator } from './iterator';
+export { Snapshot } from './snapshot';
 export { TidesDBError, checkResult } from './error';
+export {
+  TDB_MAX_CF_NAME_LEN,
+  TDB_ENCODING_PIPELINE_MAX,
+  TDB_MAX_RANGE_BOUND_SIZE,
+  TDB_MAX_LEVELS,
+  TDB_MAX_ENCODING_CHAINS,
+} from './ffi';
 export {
   CompressionAlgorithm,
   SyncMode,
   LogLevel,
   IsolationLevel,
+  TxnState,
+  StallReason,
+  IoClass,
   ErrorCode,
-  BuiltinComparator,
-  ObjStoreBackend,
   Config,
   ColumnFamilyConfig,
-  ObjectStoreConfig,
-  S3Config,
-  Stats,
+  CfStats,
   DbStats,
   CacheStats,
+  StallStat,
+  StallStats,
+  IoStat,
+  IoStats,
+  EncodingStats,
+  RangeStats,
+  LatestValue,
   CommitOp,
   CommitHookCallback,
 } from './types';

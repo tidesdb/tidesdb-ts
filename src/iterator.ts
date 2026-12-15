@@ -16,7 +16,6 @@
 // limitations under the License.
 
 import {
-  koffi,
   tidesdb_iter_seek_to_first,
   tidesdb_iter_seek_to_last,
   tidesdb_iter_seek,
@@ -26,8 +25,11 @@ import {
   tidesdb_iter_prev,
   tidesdb_iter_key,
   tidesdb_iter_value,
+  tidesdb_iter_ttl,
   tidesdb_iter_key_value,
   tidesdb_iter_free,
+  takeBuffer,
+  toNumber,
 } from './ffi';
 import { checkResult } from './error';
 import { ErrorCode } from './types';
@@ -36,7 +38,18 @@ import { ErrorCode } from './types';
 type IterPtr = unknown;
 
 /**
- * Iterator for traversing key-value pairs in a column family.
+ * Iterator for traversing key-value pairs in a column family at its
+ * transaction's snapshot.
+ *
+ * Positioning calls never throw for running off either end of the range;
+ * they leave the iterator invalid instead, so check `isValid()`. Any call may
+ * throw a `TidesDBError` with `ErrLocked` when contention kept a source from
+ * being read. The position did not move, and the call should be retried.
+ *
+ * At `RepeatableRead` and `Serializable` the interval an iterator covered is
+ * recorded for conflict detection when it is freed, so free it before
+ * committing. Freeing or resetting the transaction detaches the iterator,
+ * after which only `free()` is useful.
  */
 export class Iterator {
   private _iter: IterPtr | null;
@@ -45,40 +58,45 @@ export class Iterator {
     this._iter = iter;
   }
 
+  private ptr(): IterPtr {
+    if (!this._iter) throw new Error('Iterator has been freed');
+    return this._iter;
+  }
+
+  private static checkPosition(result: number, context: string): void {
+    if (result !== ErrorCode.ErrNotFound) checkResult(result, context);
+  }
+
   /**
    * Position the iterator at the first key.
    */
   seekToFirst(): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_seek_to_first(this._iter);
-    checkResult(result, 'failed to seek to first');
+    const result = tidesdb_iter_seek_to_first(this.ptr());
+    Iterator.checkPosition(result, 'failed to seek to first');
   }
 
   /**
    * Position the iterator at the last key.
    */
   seekToLast(): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_seek_to_last(this._iter);
-    checkResult(result, 'failed to seek to last');
+    const result = tidesdb_iter_seek_to_last(this.ptr());
+    Iterator.checkPosition(result, 'failed to seek to last');
   }
 
   /**
    * Position the iterator at the first key >= target key.
    */
   seek(key: Buffer): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_seek(this._iter, key, key.length);
-    checkResult(result, 'failed to seek');
+    const result = tidesdb_iter_seek(this.ptr(), key, key.length);
+    Iterator.checkPosition(result, 'failed to seek');
   }
 
   /**
    * Position the iterator at the last key <= target key.
    */
   seekForPrev(key: Buffer): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_seek_for_prev(this._iter, key, key.length);
-    checkResult(result, 'failed to seek for prev');
+    const result = tidesdb_iter_seek_for_prev(this.ptr(), key, key.length);
+    Iterator.checkPosition(result, 'failed to seek for prev');
   }
 
   /**
@@ -90,67 +108,60 @@ export class Iterator {
   }
 
   /**
-   * Move the iterator to the next entry.
-   * Does not throw if already at end - use isValid() to check.
+   * Move the iterator to the next entry. Leaves it invalid past the end.
    */
   next(): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_next(this._iter);
-    // Don't throw on "not found" - iterator just becomes invalid
-    if (result !== ErrorCode.Success && result !== ErrorCode.ErrNotFound) {
-      throw new Error(`failed to move to next: error code ${result}`);
-    }
+    const result = tidesdb_iter_next(this.ptr());
+    Iterator.checkPosition(result, 'failed to move to next');
   }
 
   /**
-   * Move the iterator to the previous entry.
-   * Does not throw if already at beginning - use isValid() to check.
+   * Move the iterator to the previous entry. Leaves it invalid before the start.
    */
   prev(): void {
-    if (!this._iter) throw new Error('Iterator has been freed');
-    const result = tidesdb_iter_prev(this._iter);
-    // Don't throw on "not found" - iterator just becomes invalid
-    if (result !== ErrorCode.Success && result !== ErrorCode.ErrNotFound) {
-      throw new Error(`failed to move to prev: error code ${result}`);
-    }
+    const result = tidesdb_iter_prev(this.ptr());
+    Iterator.checkPosition(result, 'failed to move to prev');
   }
 
   /**
-   * Get the current key.
+   * Get the current key. Throws `ErrNotFound` when the iterator is not valid.
    */
   key(): Buffer {
-    if (!this._iter) throw new Error('Iterator has been freed');
-
     const keyPtrOut: unknown[] = [null];
     const keySizeOut: number[] = [0];
 
-    const result = tidesdb_iter_key(this._iter, keyPtrOut, keySizeOut);
+    const result = tidesdb_iter_key(this.ptr(), keyPtrOut, keySizeOut);
     checkResult(result, 'failed to get key');
 
-    const keySize = keySizeOut[0];
-    if (keySize === 0) return Buffer.alloc(0);
-
-    // Decode the pointer to a buffer
-    return Buffer.from(koffi.decode(keyPtrOut[0], 'uint8_t', keySize) as number[]);
+    return takeBuffer(keyPtrOut[0], keySizeOut[0]);
   }
 
   /**
-   * Get the current value.
+   * Get the current value. Throws `ErrNotFound` when the iterator is not valid.
    */
   value(): Buffer {
-    if (!this._iter) throw new Error('Iterator has been freed');
-
     const valuePtrOut: unknown[] = [null];
     const valueSizeOut: number[] = [0];
 
-    const result = tidesdb_iter_value(this._iter, valuePtrOut, valueSizeOut);
+    const result = tidesdb_iter_value(this.ptr(), valuePtrOut, valueSizeOut);
     checkResult(result, 'failed to get value');
 
-    const valueSize = valueSizeOut[0];
-    if (valueSize === 0) return Buffer.alloc(0);
+    return takeBuffer(valuePtrOut[0], valueSizeOut[0]);
+  }
 
-    // Decode the pointer to a buffer
-    return Buffer.from(koffi.decode(valuePtrOut[0], 'uint8_t', valueSize) as number[]);
+  /**
+   * Get the current entry's absolute expiry in Unix seconds, without another
+   * lookup.
+   * @returns The expiry, or null when the entry never expires.
+   */
+  ttl(): number | null {
+    const ttlOut: unknown[] = [0];
+
+    const result = tidesdb_iter_ttl(this.ptr(), ttlOut);
+    checkResult(result, 'failed to get ttl');
+
+    const ttl = toNumber(ttlOut[0]);
+    return ttl < 0 ? null : ttl;
   }
 
   /**
@@ -159,15 +170,13 @@ export class Iterator {
    * @returns Object with key and value Buffers.
    */
   keyValue(): { key: Buffer; value: Buffer } {
-    if (!this._iter) throw new Error('Iterator has been freed');
-
     const keyPtrOut: unknown[] = [null];
     const keySizeOut: number[] = [0];
     const valuePtrOut: unknown[] = [null];
     const valueSizeOut: number[] = [0];
 
     const result = tidesdb_iter_key_value(
-      this._iter,
+      this.ptr(),
       keyPtrOut,
       keySizeOut,
       valuePtrOut,
@@ -175,17 +184,8 @@ export class Iterator {
     );
     checkResult(result, 'failed to get key-value');
 
-    const keySize = keySizeOut[0];
-    const valueSize = valueSizeOut[0];
-
-    const key = keySize > 0
-      ? Buffer.from(koffi.decode(keyPtrOut[0], 'uint8_t', keySize) as number[])
-      : Buffer.alloc(0);
-
-    const value = valueSize > 0
-      ? Buffer.from(koffi.decode(valuePtrOut[0], 'uint8_t', valueSize) as number[])
-      : Buffer.alloc(0);
-
+    const key = takeBuffer(keyPtrOut[0], keySizeOut[0]);
+    const value = takeBuffer(valuePtrOut[0], valueSizeOut[0]);
     return { key, value };
   }
 

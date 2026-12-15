@@ -16,7 +16,10 @@
 // limitations under the License.
 
 /**
- * Compression algorithms supported by TidesDB.
+ * Compression algorithms supported by TidesDB. Every value is always defined,
+ * but a backend is only usable when the linked library was built with it; ask
+ * `TidesDB.isCompressionAvailable()` before choosing one. The numeric value is
+ * also the encoding id recorded in an encoding pipeline.
  */
 export enum CompressionAlgorithm {
   NoCompression = 0,
@@ -27,39 +30,90 @@ export enum CompressionAlgorithm {
 }
 
 /**
- * Sync modes for durability.
+ * Durability modes for the write-ahead log, which is shared by every column
+ * family and so set once per database.
  */
 export enum SyncMode {
+  /** Nothing at commit; a crash of the process or the machine may lose commits. */
   None = 0,
+  /** fsync every commit; no commit is lost on a crash. */
   Full = 1,
+  /** fsync on a background interval; only a machine crash can lose the last interval. */
   Interval = 2,
 }
 
 /**
- * Log levels for debugging.
+ * Log levels. A message is emitted when its severity is at or above the
+ * configured level, so a higher level emits fewer lines.
  */
 export enum LogLevel {
-  Debug = 0,
-  Info = 1,
-  Warn = 2,
-  Error = 3,
-  Fatal = 4,
-  None = 99,
+  None = 0,
+  Trace = 1,
+  Info = 2,
+  Warn = 3,
+  Error = 4,
 }
 
 /**
- * Transaction isolation levels.
+ * Transaction isolation levels, weakest to strongest.
  */
 export enum IsolationLevel {
+  /** Every version is visible, including sequences still in progress. */
   ReadUncommitted = 0,
+  /** The newest committed version, with the ceiling re-read on every operation. */
   ReadCommitted = 1,
+  /** Frozen snapshot; commit validates that every key read is unchanged and no key appeared in a scanned range. */
   RepeatableRead = 2,
+  /** Frozen snapshot; commit claims each written key first-committer-wins. */
   Snapshot = 3,
+  /** Both of the checks above. */
   Serializable = 4,
 }
 
 /**
- * Error codes from TidesDB.
+ * Transaction lifecycle state, as reported by `Transaction.state()`.
+ */
+export enum TxnState {
+  /** Buffering writes, not yet resolved. */
+  Active = 0,
+  /** Durably prepared under an xid, awaiting commit or rollback. */
+  Prepared = 1,
+  /** Committed and applied. */
+  Committed = 2,
+  /** Rolled back, aborted or expired. */
+  Aborted = 3,
+}
+
+/**
+ * Places a writer can be made to wait, indexing `StallStats.reasons`.
+ */
+export enum StallReason {
+  /** Waiting on the write-ahead log, for staging space or for the write. */
+  WalAppend = 0,
+  /** Waiting to take the rotation lock while another committer rotated. */
+  RotateLock = 1,
+  /** Performing a memtable rotation on everyone's behalf. */
+  RotateWork = 2,
+  /** Held by write admission because the unflushed backlog was too deep. */
+  Admission = 3,
+  /** Inside a manifest commit. */
+  ManifestCommit = 4,
+}
+
+/**
+ * Kinds of file the engine writes, indexing `IoStats.classes`.
+ */
+export enum IoClass {
+  /** Key logs, written by flush and compaction. */
+  Sstable = 0,
+  /** The write-ahead log. */
+  Wal = 1,
+  /** Value log segments. */
+  Vlog = 2,
+}
+
+/**
+ * Result codes from TidesDB.
  */
 export enum ErrorCode {
   Success = 0,
@@ -69,447 +123,408 @@ export enum ErrorCode {
   ErrIO = -4,
   ErrCorruption = -5,
   ErrExists = -6,
+  /** Another transaction committed a conflicting write first; retry the transaction. */
   ErrConflict = -7,
+  /** A value does not fit the space that has to hold it. */
   ErrTooLarge = -8,
   ErrMemoryLimit = -9,
+  /** Invalid database handle, or the database is closing. */
   ErrInvalidDB = -10,
   ErrUnknown = -11,
+  /**
+   * Transient contention. Nothing was written and nothing is lost; retry. A
+   * commit or prepare that reports it behind a backup has ended its
+   * transaction, so the whole transaction is retried. Also returned when the
+   * directory is already open in another handle.
+   */
   ErrLocked = -12,
+  /** Defined by TidesDB 10 but not returned by any operation. */
   ErrReadonly = -13,
-  ErrBusy = -14,
-  ErrPrecondition = -15,
+  /** The transaction outlived its timeout and was aborted. */
+  ErrTxnExpired = -14,
+  /** The device or filesystem is out of space; retrying succeeds once space is freed. */
+  ErrNoSpace = -15,
+  /** The transaction was aborted from outside with `Transaction.requestAbort()`. */
+  ErrTxnAborted = -16,
+  /** The requested point in time is no longer reconstructable. */
+  ErrTooOld = -17,
+  /** The process runs as root, which TidesDB refuses on POSIX systems. */
+  ErrRootExecution = -18,
 }
 
 /**
- * Names of the built-in comparators that TidesDB auto-registers on database
- * open. Use any of these as `ColumnFamilyConfig.comparatorName` without calling
- * `registerComparator()` first.
- */
-export enum BuiltinComparator {
-  /** Binary byte-by-byte comparison (default). Shorter key sorts first on tie. */
-  Memcmp = "memcmp",
-  /** Null-terminated string comparison via `strcmp()`. Keys must be null-terminated. */
-  Lexicographic = "lexicographic",
-  /** Unsigned 64-bit integer comparison; falls back to memcmp if key size != 8. */
-  Uint64 = "uint64",
-  /** Signed 64-bit integer comparison; falls back to memcmp if key size != 8. */
-  Int64 = "int64",
-  /** Reverse binary comparison (descending order). */
-  Reverse = "reverse",
-  /** Case-insensitive ASCII comparison (A-Z folded to a-z). */
-  CaseInsensitive = "case_insensitive",
-}
-
-/**
- * Object store backend identifiers reported by the engine.
- */
-export enum ObjStoreBackend {
-  Fs = 0,
-  S3 = 1,
-  Unknown = 99,
-}
-
-/**
- * Configuration for object store mode behavior.
- */
-export interface ObjectStoreConfig {
-  /** Local directory for cached SSTable files (null = use dbPath). */
-  localCachePath?: string | null;
-  /** Maximum local cache size in bytes (0 = unlimited). */
-  localCacheMaxBytes?: number;
-  /** Cache downloaded files locally. Default: true */
-  cacheOnRead?: boolean;
-  /** Keep local copy after upload. Default: true */
-  cacheOnWrite?: boolean;
-  /** Number of parallel upload threads. Default: 4 */
-  maxConcurrentUploads?: number;
-  /** Number of parallel download threads. Default: 8 */
-  maxConcurrentDownloads?: number;
-  /** Use multipart upload above this size in bytes. Default: 64MB */
-  multipartThreshold?: number;
-  /** Chunk size for multipart uploads in bytes. Default: 8MB */
-  multipartPartSize?: number;
-  /** Upload MANIFEST after each compaction. Default: true */
-  syncManifestToObject?: boolean;
-  /** Upload closed WAL segments for replication. Default: true */
-  replicateWal?: boolean;
-  /** Block flush until WAL is uploaded (true) or upload in background (false). Default: false */
-  walUploadSync?: boolean;
-  /** Sync active WAL to object store when it grows by this many bytes (0 = off). Default: 1MB */
-  walSyncThresholdBytes?: number;
-  /** Upload WAL after every txn commit for RPO=0 replication. Default: false */
-  walSyncOnCommit?: boolean;
-  /** Enable read-only replica mode. Default: false */
-  replicaMode?: boolean;
-  /** MANIFEST poll interval for replica sync in microseconds. Default: 5000000 (5s) */
-  replicaSyncIntervalUs?: number;
-  /** Replay WAL from object store for near-real-time reads on replicas. Default: true */
-  replicaReplayWal?: boolean;
-}
-
-/**
- * Configuration for an S3-compatible object store connector (AWS S3, MinIO,
- * etc.). Requires a `libtidesdb` built with S3 support (`TIDESDB_WITH_S3`).
- * The all-default optional fields are secure: TLS verification on, the system
- * CA bundle, and the library's built-in multipart sizes.
- */
-export interface S3Config {
-  /** S3 endpoint (e.g. "s3.amazonaws.com" or "minio.local:9000"). */
-  endpoint: string;
-  /** Bucket name. */
-  bucket: string;
-  /** Key prefix (e.g. "production/db1/"). Default: none. */
-  prefix?: string | null;
-  /** AWS access key ID. */
-  accessKey: string;
-  /** AWS secret access key. */
-  secretKey: string;
-  /** AWS region (e.g. "us-east-1"). Default: none (use endpoint default / MinIO). */
-  region?: string | null;
-  /** Use HTTPS. Default: true */
-  useSsl?: boolean;
-  /** Use path-style URLs (required for MinIO). Default: false (virtual-hosted, AWS). */
-  usePathStyle?: boolean;
-  /** Custom CA bundle file path. Default: null (system bundle). */
-  tlsCaPath?: string | null;
-  /** Disable TLS peer+host verification (test only, insecure). Default: false. */
-  tlsInsecureSkipVerify?: boolean;
-  /** Object size at/above which multipart upload is used (0 = library default). */
-  multipartThreshold?: number;
-  /** Multipart chunk size in bytes (0 = library default). */
-  multipartPartSize?: number;
-}
-
-/**
- * Configuration for opening a TidesDB instance.
+ * Configuration for opening a TidesDB instance. The memtable, write-ahead log,
+ * value log, block cache and worker pool are shared by every column family, so
+ * their settings live here. Any field left out takes the library default.
  */
 export interface Config {
   /** Path to the database directory. */
   dbPath: string;
-  /** Number of flush threads. Default: 2 */
+  /** Number of flush worker threads. */
   numFlushThreads?: number;
-  /** Number of compaction threads. Default: 2 */
+  /** Number of compaction worker threads. */
   numCompactionThreads?: number;
-  /** Log level. Default: LogLevel.Info */
+  /** Minimum severity to log. Logging is process-wide; the last database opened sets it. */
   logLevel?: LogLevel;
-  /** Block cache size in bytes. Default: 64MB */
+  /** Size in bytes of the block cache for hot sstable blocks. */
   blockCacheSize?: number;
-  /** Maximum number of open SSTables. Default: 256 */
+  /**
+   * Maximum concurrently open sstable file handles. Lowered at open to fit the
+   * process's open-file ceiling; see `TidesDB.raiseOpenFileLimit()`.
+   */
   maxOpenSSTables?: number;
-  /** Global memory limit in bytes. Default: 0 (auto, 50% of system RAM). */
-  maxMemoryUsage?: number;
-  /**
-   * Global semaphore on the number of in-flight memtable flushes across all
-   * column families. Bounds total transient memory and work-queue depth when
-   * many column families flush at once. 0 falls back to the library default.
-   */
-  maxConcurrentFlushes?: number;
-  /**
-   * Close behavior. `false` (default) cancels in-flight compactions at their
-   * next checkpoint for a fast shutdown (no data loss). `true` lets in-flight
-   * compactions run to completion before `close()` returns.
-   */
-  finishCompactionsOnClose?: boolean;
-  /** Write logs to file instead of stderr. Default: false */
+  /** Write the log to `<dbPath>/LOG` instead of stderr. The sink is process-wide. */
   logToFile?: boolean;
-  /** Log file truncation size in bytes. Default: 24MB, 0 = no truncation */
+  /** Size in bytes past which the log file is truncated, 0 for never. Only with `logToFile`. */
   logTruncationAt?: number;
-  /** Enable unified memtable mode. Default: false */
-  unifiedMemtable?: boolean;
-  /** Write buffer size for unified memtable (0 = auto). */
-  unifiedMemtableWriteBufferSize?: number;
-  /** Skip list max level for unified memtable (0 = default 12). */
-  unifiedMemtableSkipListMaxLevel?: number;
-  /** Skip list probability for unified memtable (0 = default 0.25). */
-  unifiedMemtableSkipListProbability?: number;
-  /** Sync mode for unified WAL. Default: SyncMode.None */
-  unifiedMemtableSyncMode?: SyncMode;
-  /** Sync interval for unified WAL in microseconds (0 = default). */
-  unifiedMemtableSyncIntervalUs?: number;
-  /** Filesystem object store root directory. When set, enables object store mode with the FS connector. */
-  objectStoreFsPath?: string;
+  /** Memory the active memtable may occupy before it is rotated, 0 for auto. */
+  memtableWriteBufferSize?: number;
+  /** Memtable skip list max level, 0 for the default. */
+  memtableSkipListMaxLevel?: number;
+  /** Memtable skip list level probability, 0 for the default. */
+  memtableSkipListProbability?: number;
+  /** Durability mode for the write-ahead log. */
+  memtableSyncMode?: SyncMode;
+  /** fsync interval in microseconds for `SyncMode.Interval`, 0 for the default. */
+  memtableSyncIntervalUs?: number;
   /**
-   * S3-compatible object store connector. When set (and `objectStoreFsPath` is
-   * not), enables object store mode backed by S3. Requires a `libtidesdb` built
-   * with `TIDESDB_WITH_S3`.
+   * Values at or above this size go to the shared value log, 0 for the default.
+   * Keep it at or under a quarter of a column family's `btreeKlogBlockSize`.
    */
-  objectStoreS3Config?: S3Config;
-  /** Object store behavior configuration (used when an object store connector is set). */
-  objectStoreConfig?: ObjectStoreConfig;
+  valueSeparationThreshold?: number;
+  /** Size at which the value log seals a segment and opens a new one, 0 for the default. */
+  vlogSegmentSize?: number;
+  /** Immutable memtable queue depth at which writes stall for backpressure, 0 for never. */
+  memtableL0QueueStallThreshold?: number;
+  /** Seconds the active memtable may sit unwritten before it is rotated, 0 for never. */
+  memtableIdleFlushSeconds?: number;
+  /**
+   * Seconds a transaction may stay active before its next operation expires
+   * it, 0 for no timeout. Override per transaction with `Transaction.setTimeout()`.
+   */
+  txnTimeoutSeconds?: number;
 }
 
 /**
- * Configuration for a column family.
+ * Configuration for a column family. Any field left out takes the library
+ * default on create, and keeps its current value on a runtime update. Every
+ * field can be changed at runtime.
  */
 export interface ColumnFamilyConfig {
-  /** Size of write buffer in bytes. */
-  writeBufferSize?: number;
-  /** Ratio of level sizes. */
+  /** Target size ratio between successive levels. */
   levelSizeRatio?: number;
-  /** Minimum number of levels. */
+  /** Floor on the level count. */
   minLevels?: number;
-  /** Offset for dividing level. */
+  /** How far above the largest level the dividing level sits. */
   dividingLevelOffset?: number;
-  /** Threshold for klog value. */
-  klogValueThreshold?: number;
-  /** Compression algorithm. */
-  compressionAlgorithm?: CompressionAlgorithm;
-  /** Enable bloom filter. */
-  enableBloomFilter?: boolean;
-  /** Bloom filter false positive rate. */
-  bloomFpr?: number;
-  /** Enable block indexes. */
-  enableBlockIndexes?: boolean;
-  /** Index sample ratio. */
-  indexSampleRatio?: number;
-  /** Block index prefix length. */
-  blockIndexPrefixLen?: number;
-  /** Sync mode. */
-  syncMode?: SyncMode;
-  /** Sync interval in microseconds. */
-  syncIntervalUs?: number;
-  /** Comparator name. */
-  comparatorName?: string;
-  /** Skip list max level. */
-  skipListMaxLevel?: number;
-  /** Skip list probability. */
-  skipListProbability?: number;
-  /** Default isolation level. */
-  defaultIsolationLevel?: IsolationLevel;
-  /** Minimum free disk space required (bytes). */
-  minDiskSpace?: number;
-  /** L1 file count trigger for compaction. */
-  l1FileCountTrigger?: number;
-  /** L0 queue stall threshold for backpressure. */
-  l0QueueStallThreshold?: number;
+  /** Keep every value in the key log whatever its size, ignoring `Config.valueSeparationThreshold`. */
+  keepValuesInline?: boolean;
+  /** Target btree key-log node size in bytes, 0 to let the btree choose its own larger default. */
+  btreeKlogBlockSize?: number;
   /**
-   * Per-SSTable tombstone density (`tombstone_count / num_entries`) above which
-   * compaction priority escalates. Range `[0.0, 1.0]`; `0.0` (default) disables.
+   * Encodings applied in order to key-log nodes and separated values, at most
+   * eight stages. Empty stores data verbatim.
+   */
+  encodingPipeline?: CompressionAlgorithm[];
+  /**
+   * Shorthand for a one-stage `encodingPipeline`. When set it replaces the
+   * pipeline; `CompressionAlgorithm.NoCompression` clears it.
+   */
+  compressionAlgorithm?: CompressionAlgorithm;
+  /** Build bloom filters for point-get pruning. */
+  enableBloomFilter?: boolean;
+  /** Target bloom filter false-positive rate. */
+  bloomFpr?: number;
+  /** Isolation level for transactions begun with `TidesDB.beginTransactionCf()`. */
+  defaultIsolationLevel?: IsolationLevel;
+  /** L1 sstable count that triggers compaction. */
+  l1FileCountTrigger?: number;
+  /**
+   * Tombstone density in `[0, 1]` above which an sstable escalates compaction,
+   * 0 to disable.
    */
   tombstoneDensityTrigger?: number;
-  /**
-   * Minimum entry count for an SSTable to be considered by the density trigger;
-   * tables with fewer entries are ignored to prevent tiny-SSTable noise.
-   * Default: `1024`.
-   */
+  /** Minimum entries for an sstable to be judged by the density trigger, 0 for no minimum. */
   tombstoneDensityMinEntries?: number;
-  /** Use B+tree format for klog (default: false = block-based). */
-  useBtree?: boolean;
-  /** Compact less aggressively in object store mode (default: false). */
-  objectLazyCompaction?: boolean;
-  /** Download all inputs before merge in object store mode (default: true). */
-  objectPrefetchCompaction?: boolean;
 }
 
 /**
- * Statistics for a column family.
+ * Statistics for a column family. The `level*` arrays have `numLevels`
+ * entries, index 0 being L1. Memtable figures are database-level and live in
+ * `DbStats`.
  */
-export interface Stats {
-  /** Number of levels. */
+export interface CfStats {
+  /** The family's current name, which reflects renames. */
+  name: string;
+  /** Deepest level that holds an sstable, 0 for a family with nothing flushed. */
   numLevels: number;
-  /** Size of memtable in bytes. */
-  memtableSize: number;
-  /** Sizes of each level in bytes. */
+  /** A copy of the column family configuration. */
+  config: ColumnFamilyConfig;
+  /** On-disk size of each level in bytes. */
   levelSizes: number[];
-  /** Number of SSTables in each level. */
+  /** Sstable count of each level. */
   levelNumSSTables: number[];
-  /** Column family configuration. */
-  config?: ColumnFamilyConfig;
-  /** Total number of keys across memtable and all SSTables. */
-  totalKeys: number;
-  /** Total data size (klog + vlog) across all SSTables. */
-  totalDataSize: number;
-  /** Average key size in bytes. */
-  avgKeySize: number;
-  /** Average value size in bytes. */
-  avgValueSize: number;
-  /** Number of keys per level. */
+  /** Key count of each level. */
   levelKeyCounts: number[];
-  /** Read amplification (point lookup cost multiplier). */
-  readAmp: number;
-  /** Cache hit rate (0.0 if cache disabled). */
-  hitRate: number;
-  /** Whether column family uses B+tree format. */
-  useBtree?: boolean;
-  /** Total B+tree nodes across all SSTables (only if useBtree=true). */
-  btreeTotalNodes?: number;
-  /** Maximum tree height across all SSTables (only if useBtree=true). */
-  btreeMaxHeight?: number;
-  /** Average tree height across all SSTables (only if useBtree=true). */
-  btreeAvgHeight?: number;
-  /** Sum of tombstone counts across every SSTable in the column family. */
-  totalTombstones: number;
-  /** `totalTombstones / totalKeys`, or 0 when there are no keys. Range `[0.0, 1.0]`. */
-  tombstoneRatio: number;
-  /** Per-level tombstone counts (parallels `levelKeyCounts`). Length equals `numLevels`. */
+  /** Tombstone count of each level. */
   levelTombstoneCounts: number[];
-  /** Worst per-SSTable tombstone density observed in the column family. Range `[0.0, 1.0]`. */
+  /** Sum of each sstable's distinct key count. */
+  totalKeys: number;
+  /** The family's own on-disk size, the sum of its key logs. */
+  totalDataSize: number;
+  /** Average key length in bytes. */
+  avgKeySize: number;
+  /** Average value length in bytes. */
+  avgValueSize: number;
+  /** Point-lookup read amplification, the sstables a worst-case get may probe. */
+  readAmp: number;
+  /** Total btree nodes. */
+  btreeTotalNodes: number;
+  /** Maximum btree height. */
+  btreeMaxHeight: number;
+  /** Average btree height. */
+  btreeAvgHeight: number;
+  /** Total tombstones across every sstable. */
+  totalTombstones: number;
+  /** `totalTombstones / totalKeys`, 0 when there are no keys. */
+  tombstoneRatio: number;
+  /** Worst per-sstable tombstone density observed. */
   maxSstDensity: number;
-  /** 1-based level index where `maxSstDensity` was observed (0 if no SSTables). */
+  /** 1-based level where `maxSstDensity` was observed, 0 if none. */
   maxSstDensityLevel: number;
-  /**
-   * Framed bytes appended to this CF's WAL (lifetime since open). Always `0` in
-   * unified-memtable mode -- the shared WAL volume is reported db-wide via
-   * `DbStats.uwalBytesWritten`.
-   */
+  /** This family's attributed share of write-ahead log bytes. */
   walBytesWritten: number;
-  /** On-disk bytes this CF's flushes wrote to L0 SSTables (lifetime since open). */
+  /** On-disk bytes this family's flushes wrote. */
   flushBytesWritten: number;
-  /** On-disk bytes this CF's compactions wrote (lifetime since open). */
+  /** On-disk bytes this family's compactions wrote. */
   compactionBytesWritten: number;
-  /** On-disk bytes this CF's compactions read as input (lifetime since open). */
+  /** On-disk bytes this family's compactions read. */
   compactionBytesRead: number;
-  /**
-   * Logical key+value bytes committed to this CF (write-amplification
-   * denominator). CF write amplification = (wal + flush + compaction writes) /
-   * `userBytesWritten`.
-   */
+  /** Logical key and value bytes committed to this family. */
   userBytesWritten: number;
-  /** Flushed SSTables produced by this CF (lifetime since open). */
-  flushCount: number;
-  /** Compaction output SSTables produced by this CF (lifetime since open). */
+  /** Compactions this family has run. */
   compactionCount: number;
+  /** Distinct keys still only in the shared memtables. */
+  unflushedKeyCount: number;
+  /** Memory held by this family's bloom filter directories outside the block cache. */
+  filterResidentBytes: number;
 }
 
 /**
- * Database-level aggregate statistics.
+ * Database-level statistics. Sequence numbers are bigints, everything else is
+ * a number.
  */
 export interface DbStats {
   /** Number of column families. */
   numColumnFamilies: number;
-  /** System total memory in bytes. */
-  totalMemory: number;
-  /** System available memory at open time in bytes. */
-  availableMemory: number;
-  /** Resolved memory limit (auto or configured) in bytes. */
-  resolvedMemoryLimit: number;
-  /** Current memory pressure level (0=normal, 1=elevated, 2=high, 3=critical). */
-  memoryPressureLevel: number;
-  /** Number of pending flush operations (queued + in-flight). */
-  flushPendingCount: number;
-  /** Total bytes in active memtables across all CFs. */
-  totalMemtableBytes: number;
-  /** Total immutable memtables across all CFs. */
-  totalImmutableCount: number;
-  /** Total SSTables across all CFs and levels. */
+  /** Immutable memtables awaiting flush (the L0 queue depth). */
+  immutableMemtableCount: number;
+  /** Compaction jobs queued. */
+  compactionPendingCount: number;
+  /** Total sstables across every column family and level. */
   totalSstableCount: number;
-  /** Total data size (klog + vlog) across all CFs in bytes. */
+  /** On-disk key-log bytes across every column family. */
   totalDataSizeBytes: number;
-  /** Number of currently open SSTable file handles. */
+  /** Currently open sstable file handles. */
   numOpenSstables: number;
-  /** Current global sequence number. */
-  globalSeq: number;
+  /** Current global sequence number (the MVCC clock). */
+  globalSeq: bigint;
+  /** Oldest frozen snapshot any live transaction holds. */
+  minSnapshotSeq: bigint;
+  /** Live registered transactions (read committed and stronger). */
+  activeTxnCount: number;
   /** Bytes held by in-flight transactions. */
   txnMemoryBytes: number;
-  /** Number of pending compaction tasks. */
-  compactionQueueSize: number;
-  /** Number of pending flush tasks in queue. */
-  flushQueueSize: number;
-  /** Whether unified memtable mode is active. */
-  unifiedMemtableEnabled: boolean;
-  /** Bytes in unified active memtable. */
-  unifiedMemtableBytes: number;
-  /** Number of unified immutable memtables. */
-  unifiedImmutableCount: number;
-  /** Whether unified memtable is currently flushing/rotating. */
-  unifiedIsFlushing: boolean;
-  /** Next CF index to be assigned in unified mode. */
-  unifiedNextCfIndex: number;
-  /** Current unified WAL generation counter. */
-  unifiedWalGeneration: number;
-  /** Whether object store mode is active. */
-  objectStoreEnabled: boolean;
-  /** Object store connector name ("s3", "gcs", "fs", etc.). */
-  objectStoreConnector: string;
-  /** Current local file cache usage in bytes. */
-  localCacheBytesUsed: number;
-  /** Configured maximum local cache size in bytes. */
-  localCacheBytesMax: number;
-  /** Number of files tracked in local cache. */
-  localCacheNumFiles: number;
-  /** Highest WAL generation confirmed uploaded. */
-  lastUploadedGeneration: number;
-  /** Number of pending upload jobs in the queue. */
-  uploadQueueDepth: number;
-  /** Lifetime count of objects uploaded to object store. */
-  totalUploads: number;
-  /** Lifetime count of permanently failed uploads. */
-  totalUploadFailures: number;
-  /** Whether running in read-only replica mode. */
-  replicaMode: boolean;
-  /**
-   * Single-writer fencing (object-store mode): the lease epoch this primary
-   * currently holds (`0` when not a primary / no lease). A promotion that took
-   * bumps this; a fenced primary sees `replicaMode` flip back to `true`.
-   */
-  primaryEpoch: number;
-  /**
-   * Single-writer fencing (object-store mode): the highest lease epoch a
-   * replica has observed.
-   */
-  seenEpoch: number;
-  /**
-   * Framed bytes appended to the shared unified WAL (lifetime since open).
-   * `0` when unified-memtable mode is off.
-   */
-  uwalBytesWritten: number;
-  /** Per-CF WAL bytes summed across all column families (lifetime since open). */
-  walBytesWritten: number;
-  /** Flush output bytes summed across all column families (lifetime since open). */
-  flushBytesWritten: number;
-  /** Compaction output bytes summed across all column families (lifetime since open). */
-  compactionBytesWritten: number;
-  /** Compaction input bytes summed across all column families (lifetime since open). */
-  compactionBytesRead: number;
-  /**
-   * Logical committed bytes summed across all column families. Db-wide write
-   * amplification = (uwal + wal + flush + compaction writes) / `userBytesWritten`.
-   */
-  userBytesWritten: number;
-  /** Flushed SSTables summed across all column families (lifetime since open). */
+  /** Transactions committed since open. */
+  txnCommits: number;
+  /** Commits and prepares refused with a conflict since open. */
+  txnConflicts: number;
+  /** Memory the active memtable occupies. */
+  memtableBytes: number;
+  /** Whether an immutable memtable is queued or flushing. */
+  isFlushing: boolean;
+  /** Next column family id to be assigned. */
+  nextCfIndex: number;
+  /** Generation of the active write-ahead log. */
+  walGeneration: number;
+  /** Sstables flushed across every column family. */
   flushCount: number;
-  /** Compaction output SSTables summed across all column families (lifetime since open). */
+  /** Compactions run across every column family. */
   compactionCount: number;
+  /** Flush output bytes. */
+  flushBytesWritten: number;
+  /** Compaction output bytes. */
+  compactionBytesWritten: number;
+  /** Compaction input bytes. */
+  compactionBytesRead: number;
+  /** Framed write-ahead log bytes, measured at the append. */
+  walBytesWritten: number;
+  /** Logical committed bytes. */
+  userBytesWritten: number;
+  /** Total value-log file size. */
+  vlogFileSize: number;
+  /** Values currently indexed in the value log. */
+  vlogValueCount: number;
+  /** Uncompressed length the indexed values represent. */
+  vlogUsedBytes: number;
+  /** On-disk length of the indexed values. */
+  vlogStoredBytes: number;
+  /** Value-log bytes the live sstables still reference. */
+  vlogLiveBytes: number;
+  /** Open value-log segment files. */
+  vlogSegmentCount: number;
+  /** Value-log bytes ever appended, reclamation rewrites included. */
+  vlogBytesWritten: number;
+  /** Value-log bytes beyond what live values account for. */
+  vlogDeadBytes: number;
+  /** Value-log reclaims attempted. */
+  vlogReclaimCalls: number;
+  /** Value-log reclaim passes that drained a segment. */
+  vlogReclaimPasses: number;
+  /** Value-log segment files a reclaim has unlinked. */
+  vlogSegmentsRetired: number;
+  /** Sealed segments worth draining. */
+  vlogSegmentsDrainable: number;
+  /** Commits the L0 admission policy made dwell. */
+  writesThrottled: number;
+  /** Commits the L0 admission policy made wait for the flush queue. */
+  writesBlocked: number;
+  /** Total microseconds commits were held in L0 admission. */
+  writeStallUs: number;
+  /** Commits admitted only because the admission wait ceiling expired. */
+  writeStallCeilingHits: number;
 }
 
 /**
  * Statistics for the block cache.
  */
 export interface CacheStats {
-  /** Whether block cache is enabled. */
+  /** Whether the block cache is enabled. */
   enabled: boolean;
   /** Total number of cached entries. */
   totalEntries: number;
-  /** Total bytes used by cache. */
+  /** Total bytes used by the cache. */
   totalBytes: number;
   /** Cache hits. */
   hits: number;
   /** Cache misses. */
   misses: number;
-  /** Hit rate (hits / (hits + misses)). */
+  /** `hits / (hits + misses)`, 0 before any lookup. */
   hitRate: number;
   /** Number of cache partitions. */
   numPartitions: number;
 }
 
 /**
- * Represents a single operation in a committed transaction batch.
- * Passed to commit hook callbacks.
+ * How much waiting one stall reason accounted for since the database opened.
+ */
+export interface StallStat {
+  /** How many times a thread waited here. */
+  count: number;
+  /** The summed wait in microseconds. */
+  totalUs: number;
+  /** The longest single wait in microseconds. */
+  maxUs: number;
+}
+
+/**
+ * Where writers have been made to wait since the database opened.
+ */
+export interface StallStats {
+  walAppend: StallStat;
+  rotateLock: StallStat;
+  rotateWork: StallStat;
+  admission: StallStat;
+  manifestCommit: StallStat;
+  /** Every reason, indexed by `StallReason`. */
+  reasons: StallStat[];
+}
+
+/**
+ * What one class of file asked of the device since the database opened.
+ */
+export interface IoStat {
+  /** Writes issued. */
+  ops: number;
+  /** Bytes written. */
+  bytes: number;
+  /** The summed time inside those writes in microseconds. */
+  totalUs: number;
+  /** The slowest single write in microseconds. */
+  maxUs: number;
+}
+
+/**
+ * What each class of file asked of the device since the database opened.
+ */
+export interface IoStats {
+  sstable: IoStat;
+  wal: IoStat;
+  vlog: IoStat;
+  /** Every class, indexed by `IoClass`. */
+  classes: IoStat[];
+}
+
+/**
+ * What one encoding chain achieved on the data it wrote.
+ */
+export interface EncodingStats {
+  /** Encoding ids in the order applied, empty when stored verbatim. Ids 1 to 4 are `CompressionAlgorithm` values. */
+  ids: number[];
+  /** Size of the data before encoding. */
+  logicalBytes: number;
+  /** Size of the data on disk. */
+  storedBytes: number;
+  /** Values for the value log, sstables for the key logs. */
+  itemCount: number;
+}
+
+/**
+ * What a query planner needs to know about a key range.
+ */
+export interface RangeStats {
+  /** Sstables a scan of the range would merge. */
+  sstablesOverlapping: number;
+  /** Live keys the range holds. */
+  estimatedKeys: number;
+  /** Whether `estimatedKeys` was counted exactly rather than estimated. */
+  keysExact: boolean;
+}
+
+/**
+ * The newest committed version of a key, from `Transaction.getLatest()`.
+ */
+export interface LatestValue {
+  /** The value, or null when the key is absent. */
+  value: Buffer | null;
+  /** The sequence to pass to `Transaction.setWriteBase()`, returned for an absent key too. */
+  seq: bigint;
+}
+
+/**
+ * A single operation in a committed transaction batch, passed to commit hook
+ * callbacks.
  */
 export interface CommitOp {
-  /** Key data. */
+  /** The key, or the inclusive lower bound of a range or prefix delete. */
   key: Buffer;
-  /** Value data (null for deletes). */
+  /** The value, or null for every kind of delete. */
   value: Buffer | null;
-  /** Time-to-live (Unix timestamp, -1 = no expiry). */
+  /**
+   * The exclusive upper bound of a range or prefix delete, so every key in
+   * `[key, rangeEnd)` was deleted. Null for every other operation, and for a
+   * range delete with no upper bound.
+   */
+  rangeEnd: Buffer | null;
+  /** Absolute expiry in Unix seconds as the engine stored it, -1 when it never expires. */
   ttl: number;
-  /** Whether this is a delete operation. */
+  /** Whether this is a delete (point, single, range or prefix). */
   isDelete: boolean;
 }
 
 /**
- * Callback function invoked after a transaction commits to a column family.
- * Receives the full batch of operations atomically.
- * Return 0 on success; non-zero is logged as a warning but does not roll back.
+ * Callback invoked after a transaction commits to a column family, with that
+ * family's whole batch. Return 0 on success; a non-zero return or a thrown
+ * error is logged by the engine as a warning and does not roll back the commit.
  */
-export type CommitHookCallback = (ops: CommitOp[], commitSeq: number) => number;
+export type CommitHookCallback = (ops: CommitOp[], commitSeq: bigint) => number;
