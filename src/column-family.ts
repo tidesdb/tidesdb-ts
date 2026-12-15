@@ -17,52 +17,68 @@
 
 import {
   koffi,
-  tidesdb_get_stats,
-  tidesdb_free_stats,
+  tidesdb_get_cf_stats,
+  tidesdb_cf_estimate_cardinality,
+  tidesdb_range_stats,
   tidesdb_compact,
   tidesdb_compact_range,
-  tidesdb_flush_memtable,
-  tidesdb_is_flushing,
   tidesdb_is_compacting,
-  tidesdb_purge_cf,
   tidesdb_cf_update_runtime_config,
-  tidesdb_range_cost,
   tidesdb_cf_set_commit_hook,
-  tidesdb_sync_wal,
   CommitOpStruct,
   commitHookPtrType,
-  StatsStruct,
-  ColumnFamilyConfigStruct,
+  copyBytes,
+  toBigInt,
+  toNumber,
+  RegisteredCallback,
 } from "./ffi";
 import { checkResult } from "./error";
 import {
-  Stats,
+  buildCfConfigStruct,
+  decodeCfConfigStruct,
+  mergeDefined,
+} from "./config";
+import {
+  CfStats,
   ColumnFamilyConfig,
-  CompressionAlgorithm,
-  SyncMode,
-  IsolationLevel,
   CommitOp,
   CommitHookCallback,
+  RangeStats,
 } from "./types";
 
-// Opaque pointer type for column family
+// Opaque pointer types for column family and database
 type CFPtr = unknown;
+type DBPtr = unknown;
 
 /**
- * Represents a column family in TidesDB.
+ * The parts of an open database a column family handle needs: the database
+ * pointer for calls that take one, and the registry that keeps commit hook
+ * callbacks alive until they are replaced, cleared or the database closes.
+ */
+export interface ColumnFamilyOwner {
+  readonly ptr: DBPtr;
+  setHook(cf: CFPtr, registered: RegisteredCallback | null): void;
+}
+
+/**
+ * Represents a column family in TidesDB. Handles are cheap; several may refer
+ * to the same family. A handle is invalid once its family is dropped or the
+ * database is closed.
  */
 export class ColumnFamily {
   private _cf: CFPtr;
   private _name: string;
-  private _commitHookCb: unknown | null = null;
+  private _owner: ColumnFamilyOwner;
 
-  constructor(cf: CFPtr, name: string) {
+  constructor(owner: ColumnFamilyOwner, cf: CFPtr, name: string) {
+    this._owner = owner;
     this._cf = cf;
     this._name = name;
   }
 
   /**
-   * Get the name of the column family.
+   * Get the name the handle was looked up by. A rename keeps the handle valid
+   * but does not change this; `getStats().name` reports the current name.
    */
   get name(): string {
     return this._name;
@@ -78,172 +94,92 @@ export class ColumnFamily {
   /**
    * Get statistics about the column family.
    */
-  getStats(): Stats {
-    const statsPtrOut: unknown[] = [null];
-
-    const result = tidesdb_get_stats(this._cf, statsPtrOut);
+  getStats(): CfStats {
+    const out: Record<string, unknown> = {};
+    const result = tidesdb_get_cf_stats(this._cf, out);
     checkResult(result, "failed to get stats");
 
-    const statsPtr = statsPtrOut[0];
-    if (!statsPtr) {
-      throw new Error("failed to get stats: null pointer returned");
-    }
-
-    // Decode the stats struct from the pointer
-    const decoded = koffi.decode(statsPtr, StatsStruct) as Record<
-      string,
-      unknown
-    >;
-
-    const numLevels = (decoded.num_levels ?? 0) as number;
-    const memtableSize = (decoded.memtable_size ?? 0) as number;
-    const totalKeys = (decoded.total_keys ?? 0) as number;
-    const totalDataSize = (decoded.total_data_size ?? 0) as number;
-    const avgKeySize = (decoded.avg_key_size ?? 0) as number;
-    const avgValueSize = (decoded.avg_value_size ?? 0) as number;
-    const readAmp = (decoded.read_amp ?? 0) as number;
-    const hitRate = (decoded.hit_rate ?? 0) as number;
-    const useBtree = ((decoded.use_btree ?? 0) as number) !== 0;
-    const btreeTotalNodes = (decoded.btree_total_nodes ?? 0) as number;
-    const btreeMaxHeight = (decoded.btree_max_height ?? 0) as number;
-    const btreeAvgHeight = (decoded.btree_avg_height ?? 0) as number;
-    const totalTombstones = (decoded.total_tombstones ?? 0) as number;
-    const tombstoneRatio = (decoded.tombstone_ratio ?? 0) as number;
-    const maxSstDensity = (decoded.max_sst_density ?? 0) as number;
-    const maxSstDensityLevel = (decoded.max_sst_density_level ?? 0) as number;
-    const walBytesWritten = (decoded.wal_bytes_written ?? 0) as number;
-    const flushBytesWritten = (decoded.flush_bytes_written ?? 0) as number;
-    const compactionBytesWritten = (decoded.compaction_bytes_written ?? 0) as number;
-    const compactionBytesRead = (decoded.compaction_bytes_read ?? 0) as number;
-    const userBytesWritten = (decoded.user_bytes_written ?? 0) as number;
-    const flushCount = (decoded.flush_count ?? 0) as number;
-    const compactionCount = (decoded.compaction_count ?? 0) as number;
-
-    // Parse level arrays
-    const levelSizes: number[] = [];
-    const levelNumSSTables: number[] = [];
-    const levelKeyCounts: number[] = [];
-    const levelTombstoneCounts: number[] = [];
-
-    if (numLevels > 0) {
-      try {
-        if (decoded.level_sizes) {
-          const sizes = koffi.decode(
-            decoded.level_sizes,
-            "size_t",
-            numLevels,
-          ) as number[];
-          levelSizes.push(...sizes);
-        }
-        if (decoded.level_num_sstables) {
-          const counts = koffi.decode(
-            decoded.level_num_sstables,
-            "int",
-            numLevels,
-          ) as number[];
-          levelNumSSTables.push(...counts);
-        }
-        if (decoded.level_key_counts) {
-          const keyCounts = koffi.decode(
-            decoded.level_key_counts,
-            "uint64_t",
-            numLevels,
-          ) as number[];
-          levelKeyCounts.push(...keyCounts);
-        }
-        if (decoded.level_tombstone_counts) {
-          const tombstoneCounts = koffi.decode(
-            decoded.level_tombstone_counts,
-            "uint64_t",
-            numLevels,
-          ) as number[];
-          levelTombstoneCounts.push(...tombstoneCounts);
-        }
-      } catch {
-        // If decoding fails, arrays remain empty
-      }
-    }
-
-    // Decode config from the stats struct
-    let config: ColumnFamilyConfig | undefined;
-    if (decoded.config) {
-      try {
-        const cfgDecoded = koffi.decode(
-          decoded.config,
-          ColumnFamilyConfigStruct,
-        ) as Record<string, unknown>;
-        config = {
-          writeBufferSize: cfgDecoded.write_buffer_size as number,
-          levelSizeRatio: cfgDecoded.level_size_ratio as number,
-          minLevels: cfgDecoded.min_levels as number,
-          dividingLevelOffset: cfgDecoded.dividing_level_offset as number,
-          klogValueThreshold: cfgDecoded.klog_value_threshold as number,
-          compressionAlgorithm:
-            cfgDecoded.compression_algorithm as CompressionAlgorithm,
-          enableBloomFilter: (cfgDecoded.enable_bloom_filter as number) !== 0,
-          bloomFpr: cfgDecoded.bloom_fpr as number,
-          enableBlockIndexes: (cfgDecoded.enable_block_indexes as number) !== 0,
-          indexSampleRatio: cfgDecoded.index_sample_ratio as number,
-          blockIndexPrefixLen: cfgDecoded.block_index_prefix_len as number,
-          syncMode: cfgDecoded.sync_mode as SyncMode,
-          syncIntervalUs: cfgDecoded.sync_interval_us as number,
-          skipListMaxLevel: cfgDecoded.skip_list_max_level as number,
-          skipListProbability: cfgDecoded.skip_list_probability as number,
-          defaultIsolationLevel:
-            cfgDecoded.default_isolation_level as IsolationLevel,
-          minDiskSpace: cfgDecoded.min_disk_space as number,
-          l1FileCountTrigger: cfgDecoded.l1_file_count_trigger as number,
-          l0QueueStallThreshold: cfgDecoded.l0_queue_stall_threshold as number,
-          tombstoneDensityTrigger: cfgDecoded.tombstone_density_trigger as number,
-          tombstoneDensityMinEntries: cfgDecoded.tombstone_density_min_entries as number,
-          useBtree: (cfgDecoded.use_btree as number) !== 0,
-          objectLazyCompaction: (cfgDecoded.object_lazy_compaction as number) !== 0,
-          objectPrefetchCompaction: (cfgDecoded.object_prefetch_compaction as number) !== 0,
-        };
-      } catch {
-        // If decoding fails, config remains undefined
-      }
-    }
-
-    tidesdb_free_stats(statsPtr);
+    const numLevels = out.num_levels as number;
+    const levels = (field: string): number[] =>
+      (out[field] as unknown[]).slice(0, numLevels).map(toNumber);
+    const config = out.config as Record<string, unknown>;
 
     return {
+      name: config.name as string,
       numLevels,
-      memtableSize,
-      levelSizes,
-      levelNumSSTables,
-      config,
-      totalKeys,
-      totalDataSize,
-      avgKeySize,
-      avgValueSize,
-      levelKeyCounts,
-      readAmp,
-      hitRate,
-      useBtree,
-      btreeTotalNodes: useBtree ? btreeTotalNodes : undefined,
-      btreeMaxHeight: useBtree ? btreeMaxHeight : undefined,
-      btreeAvgHeight: useBtree ? btreeAvgHeight : undefined,
-      totalTombstones,
-      tombstoneRatio,
-      levelTombstoneCounts,
-      maxSstDensity,
-      maxSstDensityLevel,
-      walBytesWritten,
-      flushBytesWritten,
-      compactionBytesWritten,
-      compactionBytesRead,
-      userBytesWritten,
-      flushCount,
-      compactionCount,
+      config: decodeCfConfigStruct(config),
+      levelSizes: levels("level_sizes"),
+      levelNumSSTables: levels("level_num_sstables"),
+      levelKeyCounts: levels("level_key_counts"),
+      levelTombstoneCounts: levels("level_tombstone_counts"),
+      totalKeys: toNumber(out.total_keys),
+      totalDataSize: toNumber(out.total_data_size),
+      avgKeySize: out.avg_key_size as number,
+      avgValueSize: out.avg_value_size as number,
+      readAmp: out.read_amp as number,
+      btreeTotalNodes: toNumber(out.btree_total_nodes),
+      btreeMaxHeight: out.btree_max_height as number,
+      btreeAvgHeight: out.btree_avg_height as number,
+      totalTombstones: toNumber(out.total_tombstones),
+      tombstoneRatio: out.tombstone_ratio as number,
+      maxSstDensity: out.max_sst_density as number,
+      maxSstDensityLevel: out.max_sst_density_level as number,
+      walBytesWritten: toNumber(out.wal_bytes_written),
+      flushBytesWritten: toNumber(out.flush_bytes_written),
+      compactionBytesWritten: toNumber(out.compaction_bytes_written),
+      compactionBytesRead: toNumber(out.compaction_bytes_read),
+      userBytesWritten: toNumber(out.user_bytes_written),
+      compactionCount: toNumber(out.compaction_count),
+      unflushedKeyCount: toNumber(out.unflushed_key_count),
+      filterResidentBytes: toNumber(out.filter_resident_bytes),
     };
   }
 
   /**
-   * Manually trigger compaction for the column family.
+   * Estimate the number of distinct keys in the column family.
+   */
+  estimateCardinality(): number {
+    const out: unknown[] = [0];
+    const result = tidesdb_cf_estimate_cardinality(this._cf, out);
+    checkResult(result, "failed to estimate cardinality");
+    return toNumber(out[0]);
+  }
+
+  /**
+   * Describe the key range `[keyA, keyB)` for a query planner: how many
+   * sstables a scan would merge and how many live keys it holds. Both figures
+   * come from one layout snapshot, and the count includes data still in the
+   * memtable.
+   * @param keyA Range start, inclusive.
+   * @param keyB Range end, exclusive.
+   */
+  rangeStats(keyA: Buffer, keyB: Buffer): RangeStats {
+    const out: Record<string, unknown> = {};
+    const result = tidesdb_range_stats(
+      this._owner.ptr,
+      this._cf,
+      keyA,
+      keyA.length,
+      keyB,
+      keyB.length,
+      out,
+    );
+    checkResult(result, "failed to get range stats");
+
+    return {
+      sstablesOverlapping: toNumber(out.sstables_overlapping),
+      estimatedKeys: toNumber(out.estimated_keys),
+      keysExact: (out.keys_exact as number) !== 0,
+    };
+  }
+
+  /**
+   * Synchronously run one forced compaction pass, merging even when no
+   * trigger is due. Throws `ErrLocked` without waiting if the family is
+   * already compacting, being reconfigured or being renamed; retry later.
    */
   compact(): void {
-    const result = tidesdb_compact(this._cf);
+    const result = tidesdb_compact(this._owner.ptr, this._cf);
     checkResult(result, "failed to compact column family");
   }
 
@@ -252,11 +188,9 @@ export class ColumnFamily {
    * `[startKey, endKey)`. Output is merged toward the largest level affected.
    *
    * Pass `null` for an unbounded endpoint on that side. Both endpoints
-   * `null`/empty is rejected with `ErrInvalidArgs`; for full CF compaction
-   * use `compact()`.
-   *
-   * Blocks the calling thread until the merge commits or fails (does not
-   * enqueue onto the compaction thread pool).
+   * `null` or empty is rejected with `ErrInvalidArgs`; for full compaction
+   * use `compact()`. Throws `ErrLocked` without waiting if the family is
+   * already compacting or the layout moved while planning.
    *
    * @param startKey Inclusive start key, or null for unbounded.
    * @param endKey Exclusive end key, or null for unbounded.
@@ -268,6 +202,7 @@ export class ColumnFamily {
     const endSize = endBuf ? endBuf.length : 0;
 
     const result = tidesdb_compact_range(
+      this._owner.ptr,
       this._cf,
       startBuf,
       startSize,
@@ -278,23 +213,8 @@ export class ColumnFamily {
   }
 
   /**
-   * Manually trigger memtable flush for the column family.
-   */
-  flushMemtable(): void {
-    const result = tidesdb_flush_memtable(this._cf);
-    checkResult(result, "failed to flush memtable");
-  }
-
-  /**
-   * Check if a flush operation is in progress.
-   * @returns true if flushing, false otherwise.
-   */
-  isFlushing(): boolean {
-    return tidesdb_is_flushing(this._cf) !== 0;
-  }
-
-  /**
-   * Check if a compaction operation is in progress.
+   * Check if a compaction is in progress. This is also true while a runtime
+   * configuration update or a rename holds the family.
    * @returns true if compacting, false otherwise.
    */
   isCompacting(): boolean {
@@ -302,71 +222,24 @@ export class ColumnFamily {
   }
 
   /**
-   * Purge this column family by flushing and synchronously compacting.
-   */
-  purgeColumnFamily(): void {
-    const result = tidesdb_purge_cf(this._cf);
-    checkResult(result, "failed to purge column family");
-  }
-
-  /**
-   * Update runtime-safe configuration settings.
-   * Changes apply to new operations only.
-   * @param config New configuration values.
-   * @param persistToDisk If true, save changes to config.ini.
+   * Apply configuration changes at runtime. Every field can change, since
+   * keys are always ordered byte-wise. Fields left out of `config` keep their
+   * current values. Throws `ErrLocked` without waiting if the family is
+   * compacting or under another reconfiguration or rename, and
+   * `ErrInvalidArgs` for a configuration that fails validation.
+   * @param config Fields to change.
+   * @param persistToDisk If true, write the configuration to the manifest so
+   *                      it survives a reopen.
    */
   updateRuntimeConfig(
     config: ColumnFamilyConfig,
     persistToDisk: boolean = false,
   ): void {
-    // Build the comparator_name as an array of char codes
-    const comparatorNameArr = new Array(64).fill(0);
-    if (config.comparatorName) {
-      const nameBytes = Buffer.from(config.comparatorName, "utf8");
-      for (let i = 0; i < Math.min(nameBytes.length, 63); i++) {
-        comparatorNameArr[i] = nameBytes[i];
-      }
-    }
-
-    const comparatorCtxArr = new Array(256).fill(0);
-
-    const cConfig = {
-      write_buffer_size: config.writeBufferSize ?? 0,
-      level_size_ratio: config.levelSizeRatio ?? 0,
-      min_levels: config.minLevels ?? 0,
-      dividing_level_offset: config.dividingLevelOffset ?? 0,
-      klog_value_threshold: config.klogValueThreshold ?? 0,
-      compression_algorithm:
-        config.compressionAlgorithm ?? CompressionAlgorithm.Lz4Compression,
-      enable_bloom_filter: config.enableBloomFilter ? 1 : 0,
-      bloom_fpr: config.bloomFpr ?? 0.01,
-      enable_block_indexes: config.enableBlockIndexes ? 1 : 0,
-      index_sample_ratio: config.indexSampleRatio ?? 1,
-      block_index_prefix_len: config.blockIndexPrefixLen ?? 16,
-      sync_mode: config.syncMode ?? SyncMode.Full,
-      sync_interval_us: config.syncIntervalUs ?? 128000,
-      comparator_name: comparatorNameArr,
-      comparator_ctx_str: comparatorCtxArr,
-      comparator_fn_cached: null,
-      comparator_ctx_cached: null,
-      skip_list_max_level: config.skipListMaxLevel ?? 12,
-      skip_list_probability: config.skipListProbability ?? 0.25,
-      default_isolation_level:
-        config.defaultIsolationLevel ?? IsolationLevel.ReadCommitted,
-      min_disk_space: config.minDiskSpace ?? 100 * 1024 * 1024,
-      l1_file_count_trigger: config.l1FileCountTrigger ?? 4,
-      l0_queue_stall_threshold: config.l0QueueStallThreshold ?? 20,
-      tombstone_density_trigger: config.tombstoneDensityTrigger ?? 0,
-      tombstone_density_min_entries: config.tombstoneDensityMinEntries ?? 0,
-      use_btree: config.useBtree ? 1 : 0,
-      commit_hook_fn: null,
-      commit_hook_ctx: null,
-      object_target_file_size: 0,
-      object_lazy_compaction: config.objectLazyCompaction ? 1 : 0,
-      object_prefetch_compaction: config.objectPrefetchCompaction === false ? 0 : 1,
-    };
+    const merged = mergeDefined(this.getStats().config, config);
+    const cConfig = buildCfConfigStruct(merged, this._name);
 
     const result = tidesdb_cf_update_runtime_config(
+      this._owner.ptr,
       this._cf,
       cConfig,
       persistToDisk ? 1 : 0,
@@ -375,80 +248,41 @@ export class ColumnFamily {
   }
 
   /**
-   * Set a commit hook callback for this column family.
-   * The callback fires synchronously after every transaction commit,
-   * receiving the full batch of committed operations atomically.
+   * Set a commit hook callback for this column family, replacing any existing
+   * one. The callback fires synchronously on the committing thread after every
+   * commit (and every `commitPrepared()`) that touches the family, with the
+   * family's whole batch, once the commit is logged, applied and visible. It is
+   * not a durability signal under `SyncMode.None` or `SyncMode.Interval`.
+   * The hook belongs to the column family, not the handle, and stays installed
+   * until it is replaced, cleared, or the database closes.
    * @param callback Function invoked with (ops, commitSeq). Return 0 on success.
    */
   setCommitHook(callback: CommitHookCallback): void {
-    // Clear existing hook first
-    if (this._commitHookCb) {
-      this.clearCommitHook();
-    }
-
-    // Create wrapper that decodes C data to TypeScript types
     const wrapper = (
       opsPtr: unknown,
       numOps: number,
-      commitSeq: number,
+      commitSeq: unknown,
       _ctx: unknown,
     ): number => {
       try {
-        const ops: CommitOp[] = [];
-
-        if (numOps > 0 && opsPtr) {
-          const rawOps = koffi.decode(opsPtr, CommitOpStruct, numOps) as Array<
-            Record<string, unknown>
-          >;
-
-          for (const rawOp of rawOps) {
-            const keySize = rawOp.key_size as number;
-            const valueSize = rawOp.value_size as number;
-            const isDelete = (rawOp.is_delete as number) !== 0;
-
-            let key = Buffer.alloc(0);
-            if (rawOp.key && keySize > 0) {
-              const keyBytes = koffi.decode(
-                rawOp.key,
-                "uint8_t",
-                keySize,
-              ) as number[];
-              key = Buffer.from(keyBytes);
-            }
-
-            let value: Buffer | null = null;
-            if (!isDelete && rawOp.value && valueSize > 0) {
-              const valueBytes = koffi.decode(
-                rawOp.value,
-                "uint8_t",
-                valueSize,
-              ) as number[];
-              value = Buffer.from(valueBytes);
-            }
-
-            ops.push({
-              key,
-              value,
-              ttl: rawOp.ttl as number,
-              isDelete,
-            });
-          }
-        }
-
-        return callback(ops, commitSeq);
+        return callback(decodeCommitOps(opsPtr, numOps), toBigInt(commitSeq));
       } catch {
         return -1;
       }
     };
 
-    this._commitHookCb = koffi.register(wrapper, commitHookPtrType);
-
+    const registered = koffi.register(wrapper, commitHookPtrType);
     const result = tidesdb_cf_set_commit_hook(
+      this._owner.ptr,
       this._cf,
-      this._commitHookCb,
+      registered,
       null,
     );
-    checkResult(result, "failed to set commit hook");
+    if (result !== 0) {
+      koffi.unregister(registered);
+      checkResult(result, "failed to set commit hook");
+    }
+    this._owner.setHook(this._cf, registered);
   }
 
   /**
@@ -456,37 +290,37 @@ export class ColumnFamily {
    * Disables the callback immediately.
    */
   clearCommitHook(): void {
-    const result = tidesdb_cf_set_commit_hook(this._cf, null, null);
-    checkResult(result, "failed to clear commit hook");
-
-    if (this._commitHookCb) {
-      koffi.unregister(this._commitHookCb as never);
-      this._commitHookCb = null;
-    }
-  }
-
-  /**
-   * Force an immediate fsync of the active write-ahead log for this column family.
-   * Useful for explicit durability control when using SyncMode.None or SyncMode.Interval.
-   */
-  syncWal(): void {
-    const result = tidesdb_sync_wal(this._cf);
-    checkResult(result, "failed to sync WAL");
-  }
-
-  rangeCost(keyA: Buffer, keyB: Buffer): number {
-    const costOut: number[] = [0.0];
-
-    const result = tidesdb_range_cost(
+    const result = tidesdb_cf_set_commit_hook(
+      this._owner.ptr,
       this._cf,
-      keyA,
-      keyA.length,
-      keyB,
-      keyB.length,
-      costOut,
+      null,
+      null,
     );
-    checkResult(result, "failed to estimate range cost");
-
-    return costOut[0];
+    checkResult(result, "failed to clear commit hook");
+    this._owner.setHook(this._cf, null);
   }
+}
+
+/**
+ * Decode the ops a commit hook receives. A delete that carries a value is a
+ * range or prefix delete, and the value is its exclusive upper bound.
+ */
+function decodeCommitOps(opsPtr: unknown, numOps: number): CommitOp[] {
+  if (numOps <= 0 || !opsPtr) return [];
+
+  const rawOps = koffi.decode(opsPtr, CommitOpStruct, numOps) as Array<
+    Record<string, unknown>
+  >;
+
+  return rawOps.map((raw) => {
+    const isDelete = (raw.is_delete as number) !== 0;
+    const bytes = copyBytes(raw.value, raw.value_size as number);
+    return {
+      key: copyBytes(raw.key, raw.key_size as number),
+      value: isDelete ? null : bytes,
+      rangeEnd: isDelete && bytes.length > 0 ? bytes : null,
+      ttl: toNumber(raw.ttl),
+      isDelete,
+    };
+  });
 }
