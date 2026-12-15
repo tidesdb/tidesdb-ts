@@ -15,10 +15,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { tidesdb_strerror } from './ffi';
 import { ErrorCode } from './types';
 
 /**
- * TidesDB error class.
+ * TidesDB error class. The message is the library's own description of the
+ * code (`tidesdb_strerror`), prefixed with the context of the failed call.
  */
 export class TidesDBError extends Error {
   public readonly code: ErrorCode;
@@ -32,41 +34,18 @@ export class TidesDBError extends Error {
     this.context = context;
   }
 
+  /**
+   * Whether the operation failed to transient contention (`ErrLocked`) and
+   * should simply be retried. Nothing was written and nothing is wrong with
+   * the database. A commit or prepare that failed this way has already ended
+   * its transaction, so what is retried there is the whole transaction.
+   */
+  get isRetryable(): boolean {
+    return this.code === ErrorCode.ErrLocked;
+  }
+
   private static getErrorMessage(code: ErrorCode): string {
-    switch (code) {
-      case ErrorCode.Success:
-        return 'success';
-      case ErrorCode.ErrMemory:
-        return 'memory allocation failed';
-      case ErrorCode.ErrInvalidArgs:
-        return 'invalid arguments';
-      case ErrorCode.ErrNotFound:
-        return 'not found';
-      case ErrorCode.ErrIO:
-        return 'I/O error';
-      case ErrorCode.ErrCorruption:
-        return 'data corruption';
-      case ErrorCode.ErrExists:
-        return 'already exists';
-      case ErrorCode.ErrConflict:
-        return 'transaction conflict';
-      case ErrorCode.ErrTooLarge:
-        return 'key or value too large';
-      case ErrorCode.ErrMemoryLimit:
-        return 'memory limit exceeded';
-      case ErrorCode.ErrInvalidDB:
-        return 'invalid database handle';
-      case ErrorCode.ErrLocked:
-        return 'database is locked';
-      case ErrorCode.ErrReadonly:
-        return 'database is read-only';
-      case ErrorCode.ErrBusy:
-        return 'resource is busy';
-      case ErrorCode.ErrPrecondition:
-        return 'precondition failed';
-      default:
-        return 'unknown error';
-    }
+    return tidesdb_strerror(code) as string;
   }
 }
 
